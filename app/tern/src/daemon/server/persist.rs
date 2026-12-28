@@ -701,17 +701,10 @@ impl Daemon {
 				let handle = handle.as_ref();
 				let reopen = Reopen::Resume;
 				let filter = |opening: Opening<'_>| {
-					let line = pane.command.as_deref();
-					let own = opening.command;
-					let filtered =
-						self.filter_reopen(pane.pane, &pane.cwd, &pane.program, line, opening);
-					if let Some(state::ResumePlan::WrappedAcp { flags }) = &plan {
-						let mut command = filtered.unwrap_or_else(|| own.to_owned());
-						command.push_str(flags);
-						Some(command)
-					} else {
-						filtered
-					}
+					opening.filter_resume(plan.as_ref(), |opening| {
+						let line = pane.command.as_deref();
+						self.filter_reopen(pane.pane, &pane.cwd, &pane.program, line, opening)
+					})
 				};
 				let relaunch =
 					state::relaunch(&pane.program, &pane.args, &pane.cwd, handle, reopen, filter)

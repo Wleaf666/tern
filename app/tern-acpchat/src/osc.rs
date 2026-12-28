@@ -210,7 +210,9 @@ pub fn session(agent: &str, session: &str) -> Vec<u8> {
 /// with Tern's console program `exe` ([`crate::Launch::exe`]; `tern` when it
 /// is `None`, relative or holds control characters), authenticated with
 /// `token`. Only Antigravity's server flags travel with a resume, never the
-/// original command (which may also have sent a prompt).
+/// original command (which may also have sent a prompt). Do not persist
+/// Copilot's server arguments wholesale: `--additional-mcp-config` can
+/// include inline credentials, and the daemon saves the record to disk.
 pub fn resume(
 	exe: Option<&str>,
 	agent: &str,
@@ -382,7 +384,10 @@ mod tests {
 		assert_eq!(argv[2..5], flags);
 		assert_eq!(argv[5..], ["--resume", "agy:s:1"]);
 		assert_eq!(report("agy", &[]).unwrap(), ["tern", "acp", "--resume", "agy:s:1"]);
-		assert_eq!(report("copilot", &flags).unwrap(), ["tern", "acp", "--resume", "copilot:s:1"]);
+		let config =
+			[String::from("--additional-mcp-config"), String::from(r#"{"env":{"KEY":"private"}}"#)];
+		let copilot = report("copilot", &config).expect("resume");
+		assert!(!copilot.iter().any(|word| word.contains("private")));
 		for bad in [String::from("--agent=a\nb"), format!("--agent={}", "a".repeat(RESUME_MAX_BYTES))]
 		{
 			assert!(resume(None, "agy", "s", &cwd, &[flags[0].clone(), bad], "token").is_none());

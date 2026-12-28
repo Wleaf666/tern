@@ -221,7 +221,7 @@ back.
 | `agent` | `"omp" \| "acp"` | omp, or a `tern acp` chat |
 | `session` | `string` | omp's session file, or the `tern acp` chat's `<agent>:<session>` |
 | `how` | `"resume" \| "restore" \| "fork"` | The flag that follows the command: `--restore` for an omp that understands it, `--resume` otherwise, `--fork` in a fork |
-| `command` | `string` | What Tern runs before the flag: `omp` in a shell where it was typed, an agent pane's own command, or `tern acp` |
+| `command` | `string` | What Tern runs before the flag: `omp` in a shell where it was typed, an agent pane's own command, or the ACP launcher with any saved server flags |
 | `line` | `string?` | The command line the pane's shell was running (`sandbox -k omp --model x`); `nil` when unknown, as in an agent pane |
 
 Return the command to run in place of `command`, or `nil` to keep it. Tern
@@ -229,10 +229,12 @@ appends the flag and the session, quoted for the shell, so the result is
 only what comes before them, written for `shell`: quote any word that needs
 it.
 
-- An agent pane keeps the command it ran: after a restart that ran your
+- An omp agent pane keeps the command it ran: after a restart that ran your
   result, the next one hands you that result as `command`. Check whether
-  your wrapper is already there before adding it. A `tern acp` chat always
-  comes as `tern acp`.
+  your wrapper is already there before adding it.
+- An ACP chat starts each restore from its launcher. On an Antigravity
+  resume, `command` can include quoted server flags such as `--sandbox`.
+  Wrap `command` to keep them; a replacement doesn't inherit them.
 - Only plugins that registered a `reopen` handler are asked, in id order,
   each seeing the command the previous one returned; one plugin's handlers
   run in registration order.

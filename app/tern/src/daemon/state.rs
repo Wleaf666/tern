@@ -645,6 +645,22 @@ pub(super) struct Opening<'a> {
 	pub(super) command: &'a str,
 }
 
+impl Opening<'_> {
+	/// Show the filter the entire command before `--resume`. A wrapper can
+	/// keep the server flags, but a replacement must not inherit them.
+	pub(super) fn filter_resume(
+		self,
+		plan: Option<&ResumePlan>,
+		filter: impl FnOnce(Opening<'_>) -> Option<String>,
+	) -> Option<String> {
+		let Some(ResumePlan::WrappedAcp { flags }) = plan else {
+			return filter(self);
+		};
+		let command = format!("{}{flags}", self.command);
+		filter(Opening { command: &command, ..self }).or(Some(command))
+	}
+}
+
 /// The arguments that run a saved agent pane's chat again, opening the
 /// session it reported (`handle`) as `reopen` says, in its shell `program`
 /// working in `cwd` ([`relaunch_in`]); `None` in a shell of no known
@@ -925,6 +941,16 @@ pub(super) fn select_resume<'a>(
 		.copied()
 }
 
+/// A shell may report a logical `$PWD` while the chat reports its physical
+/// directory. Two failed lookups are not evidence of a match.
+fn same_directory(chat: &str, pane: &str) -> bool {
+	let (chat, pane) = (Path::new(chat), Path::new(pane));
+	chat == pane
+		|| chat
+			.canonicalize()
+			.is_ok_and(|a| pane.canonicalize().is_ok_and(|b| a == b))
+}
+
 /// Plans how to resume `pane`'s selected OSC 7577 record for `current_user`,
 /// or `None` when the pane has no eligible OSC 7577 record.
 /// With a plugin's `reopen` hook (`reopen_hooked`), a record of the pane's
@@ -955,8 +981,8 @@ pub(super) fn plan_resume(
 				|| !target.starts_with("agy:")
 				|| record
 					.cwd
-					.as_ref()
-					.is_some_and(|cwd| Path::new(cwd) != Path::new(&pane.cwd))
+					.as_deref()
+					.is_some_and(|cwd| !same_directory(cwd, &pane.cwd))
 			{
 				return None;
 			}
@@ -2743,6 +2769,91 @@ mod tests {
 			relaunch("/bin/sh", &wrapped, "/", None, Reopen::Resume, wrap),
 			Some(wrapped.clone())
 		);
+	}
+
+	#[cfg(any(unix, windows))]
+	#[test]
+	fn a_wrapped_acp_resume_keeps_server_flags_once_in_a_linked_folder() {
+		let dir = tempfile::tempdir().expect("tmp");
+		let project = dir.path().join("project");
+		let link = dir.path().join("link");
+		std::fs::create_dir(&project).expect("project");
+		#[cfg(unix)]
+		stencil_os::fs::symlink(&project, &link, stencil_os::fs::LinkTo::Dir).expect("symlink");
+		#[cfg(windows)]
+		stencil_os::fs::junction(&project, &link).expect("junction");
+
+		let mut p = saved(1, &Screen::new(80, 24));
+		p.cwd = link.to_string_lossy().into_owned();
+		p.acp_session = Some("agy:abc".into());
+		p.resume.push(ResumeRecord {
+			pid:           7,
+			argv:          words(&[
+				"tern",
+				"acp",
+				"--sandbox",
+				"--agent=code reviewer",
+				"--resume",
+				"agy:abc",
+			]),
+			cwd:           Some(
+				project
+					.canonicalize()
+					.unwrap()
+					.to_string_lossy()
+					.into_owned(),
+			),
+			process_cwd:   None,
+			first_process: false,
+			ancestors:     Vec::new(),
+			user:          "uid:501".into(),
+			started:       Some(1),
+			exited_at_ms:  None,
+		});
+		let plan = plan_resume(&p, "uid:501", true);
+		let handle = Handle::Acp("agy:abc".into());
+		let wrap = |opening: Opening<'_>| {
+			opening.filter_resume(plan.as_ref(), |ev| Some(format!("sandbox -k {}", ev.command)))
+		};
+		let mut args = words(&["-c", "tern acp agy"]);
+		for _ in 0..2 {
+			args = relaunch(&p.program, &args, &p.cwd, Some(&handle), Reopen::Resume, wrap)
+				.expect("agent pane");
+			assert_eq!(args, [
+				"-c",
+				"sandbox -k tern acp '--sandbox' '--agent=code reviewer' --resume \"$1\"",
+				"tern",
+				"agy:abc",
+			]);
+		}
+		let typed = typed_reopen(&p.program, &[], &p.cwd, Some(&handle), Reopen::Resume, wrap);
+		assert_eq!(
+			typed,
+			Some(format!(
+				"sandbox -k {} '--sandbox' '--agent=code reviewer' --resume 'agy:abc'",
+				acp_launcher(Flavor::Posix)
+			))
+		);
+		let keep = |opening: Opening<'_>| opening.filter_resume(plan.as_ref(), |_| None);
+		let kept = relaunch(&p.program, &args, &p.cwd, Some(&handle), Reopen::Resume, keep)
+			.expect("unmodified command");
+		assert_eq!(kept[1], "tern acp '--sandbox' '--agent=code reviewer' --resume \"$1\"");
+		// A replacement, unlike a wrapper, did not ask for any server flags.
+		let replace =
+			|opening: Opening<'_>| opening.filter_resume(plan.as_ref(), |_| Some("other-chat".into()));
+		assert_eq!(
+			typed_reopen(&p.program, &[], &p.cwd, Some(&handle), Reopen::Resume, replace).as_deref(),
+			Some("other-chat --resume 'agy:abc'")
+		);
+		p.cwd = dir.path().join("missing").to_string_lossy().into_owned();
+		assert_eq!(plan_resume(&p, "uid:501", true), None);
+		p.resume[0].cwd = Some(
+			dir.path()
+				.join("also-missing")
+				.to_string_lossy()
+				.into_owned(),
+		);
+		assert_eq!(plan_resume(&p, "uid:501", true), None);
 	}
 
 	#[test]

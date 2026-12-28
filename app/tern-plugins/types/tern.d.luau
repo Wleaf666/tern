@@ -984,8 +984,8 @@ export type ReopenEvent = {
 	session: string,
 	--- `resume` or `restore` after a restart, `fork` in a fork.
 	how: "resume" | "restore" | "fork",
-	--- What runs before the flag: `omp` typed at a shell's prompt, an agent pane's own command, or `tern acp`; an
-	--- earlier plugin's result.
+	--- What runs before the flag: `omp` at a shell prompt, an agent pane's own command, the ACP launcher with any
+	--- saved server flags, or an earlier plugin's result. Wrap this command to keep its flags; replacing it drops them.
 	command: string,
 	--- The command line the pane's shell was running (`sandbox -k omp`), when known.
 	line: string?,
