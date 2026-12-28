@@ -617,15 +617,26 @@ impl App {
 		}
 		self.launch.cwd = place.cwd;
 		self.launch.add_dirs = place.add_dirs;
-		if let Some(id) = &self.session.id
-			&& let Some(token) = &self.resume_token
-			&& let Some(seq) = osc::resume(
-				self.launch.exe.as_deref(),
-				&self.launch.agent.id,
-				&id.0,
-				&self.launch.cwd,
-				token,
-			) {
+		if let Some(id) = &self.session.id {
+			self.report_resume(ui, id);
+		}
+	}
+
+	/// Replace the whole record when the session or its folder changes. An
+	/// invalid report must not leave the previous session's command active.
+	fn report_resume(&self, ui: &mut Ui, id: &acp::SessionId) {
+		let Some(token) = &self.resume_token else {
+			return;
+		};
+		let report = osc::resume(
+			self.launch.exe.as_deref(),
+			&self.launch.agent.id,
+			&id.0,
+			&self.launch.cwd,
+			&self.launch.forward.args,
+			token,
+		);
+		if let Some(seq) = report.or_else(|| osc::resume_clear(token)) {
 			ui.raw(&seq);
 		}
 	}
@@ -674,19 +685,7 @@ impl App {
 		if let Some(config) = config {
 			self.transcript.session.config = config;
 		}
-		if let Some(token) = &self.resume_token {
-			if let Some(seq) = osc::resume(
-				self.launch.exe.as_deref(),
-				&self.launch.agent.id,
-				&id.0,
-				&self.launch.cwd,
-				token,
-			) {
-				ui.raw(&seq);
-			} else if let Some(clear) = osc::resume_clear(token) {
-				ui.raw(&clear);
-			}
-		}
+		self.report_resume(ui, &id);
 		self.session.id = Some(id);
 		self.sign_in.signed_out = false;
 		self.index_session(None);

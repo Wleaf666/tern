@@ -20,9 +20,29 @@ use stencil_acp::{
 	Dirs,
 	catalog::{BUILTINS, Launch},
 };
-use tern_acpchat::{Exit, Offer};
+use tern_acpchat::{Exit, Offer, Start};
 
+use super::Chat;
 use crate::settings::Settings;
+
+/// The daemon's `tern acp FLAGS… --resume agy:SESSION`. Accept only the
+/// canonical flags that went to `agy acp`, not a prompt or another start.
+/// The session is an exact ACP id, not a CLI session search.
+pub(super) fn agy_resume(args: &[String]) -> Option<Chat> {
+	let [flags @ .., option, target] = args else {
+		return None;
+	};
+	if flags.is_empty() || option != "--resume" {
+		return None;
+	}
+	let session = target.strip_prefix("agy:").filter(|s| !s.is_empty())?;
+	let mut chat = grammar::chat("agy", flags)?;
+	if chat.forward.args != flags {
+		return None;
+	}
+	chat.start = Start::Resume(session.to_owned());
+	Some(chat)
+}
 
 /// Runs typed `cli` with `args`: its chat, or the CLI itself.
 pub(super) fn run(cli: &str, args: &[String]) -> ExitCode {

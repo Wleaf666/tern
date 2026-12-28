@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+#### omp & agent chats
+
+- Antigravity chats lost startup flags such as `--dangerously-skip-permissions` when Tern restarted
+
 ## 1.0.6
 
 ### Added

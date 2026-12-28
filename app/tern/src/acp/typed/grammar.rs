@@ -1075,6 +1075,55 @@ mod tests {
 	}
 
 	#[test]
+	fn antigravity_restarts_its_server_without_repeating_the_prompt() {
+		use crate::acp::args::{Invocation, parse};
+
+		let mut chat = typed("agy", &[
+			"-c",
+			"-i",
+			"only once",
+			"-dangerously-skip-permissions=true",
+			"--sandbox",
+			"--agent",
+			"code reviewer",
+			"--log-file",
+			r"C:\it's a log\日志.txt",
+		])
+		.expect("typed chat");
+		for id in ["s:1", "s:2"] {
+			let mut argv = chat.forward.args.clone();
+			argv.extend(["--resume".to_owned(), format!("agy:{id}")]);
+			let Invocation::Direct { agent, chat: resumed } = parse(argv).expect("reopens") else {
+				panic!("not a direct resume");
+			};
+			assert_eq!(agent, "agy");
+			assert_eq!(resumed.start, Start::Resume(id.into()));
+			assert_eq!(resumed.prompt, None);
+			assert_eq!(resumed.forward.args, [
+				"--dangerously-skip-permissions",
+				"--sandbox",
+				"--agent=code reviewer",
+				r"--log-file=C:\it's a log\日志.txt",
+			]);
+			chat = resumed;
+		}
+		let bypass = "--dangerously-skip-permissions";
+		for args in [
+			&[bypass, "--fork", "agy:s"][..],
+			&[bypass, "--resume", "claude:s"],
+			&[bypass, "-i", "again", "--resume", "agy:s"],
+			&[bypass, "--resume", "agy:"],
+			&["--unknown", "--resume", "agy:s"],
+		] {
+			assert!(parse(words(args)).is_err(), "{args:?}");
+		}
+		assert_eq!(
+			parse(words(&["--resume", "agy:s"])),
+			Ok(Invocation::Direct { agent: "agy".into(), chat: at(Start::Resume("s".into())) })
+		);
+	}
+
+	#[test]
 	fn agents_get_the_flags_only_they_apply() {
 		let cases: Vec<(&str, &[&str], Option<Chat>)> = vec![
 			(

@@ -692,7 +692,7 @@ impl Daemon {
 				resume_argv: None,
 				awaits:      Some(dir),
 			},
-			None => {
+			plan @ (None | Some(state::ResumePlan::WrappedAcp { .. })) => {
 				let handle = pane
 					.acp_session
 					.clone()
@@ -702,7 +702,16 @@ impl Daemon {
 				let reopen = Reopen::Resume;
 				let filter = |opening: Opening<'_>| {
 					let line = pane.command.as_deref();
-					self.filter_reopen(pane.pane, &pane.cwd, &pane.program, line, opening)
+					let own = opening.command;
+					let filtered =
+						self.filter_reopen(pane.pane, &pane.cwd, &pane.program, line, opening);
+					if let Some(state::ResumePlan::WrappedAcp { flags }) = &plan {
+						let mut command = filtered.unwrap_or_else(|| own.to_owned());
+						command.push_str(flags);
+						Some(command)
+					} else {
+						filtered
+					}
 				};
 				let relaunch =
 					state::relaunch(&pane.program, &pane.args, &pane.cwd, handle, reopen, filter)

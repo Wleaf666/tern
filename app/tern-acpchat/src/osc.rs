@@ -209,13 +209,14 @@ pub fn session(agent: &str, session: &str) -> Vec<u8> {
 /// OSC 7577: reports how to resume `tern acp` on `agent`'s `session` in `cwd`
 /// with Tern's console program `exe` ([`crate::Launch::exe`]; `tern` when it
 /// is `None`, relative or holds control characters), authenticated with
-/// `token`. Returns `None` if the sequence cannot fit within the protocol
-/// limit or contains control characters.
+/// `token`. Only Antigravity's server flags travel with a resume, never the
+/// original command (which may also have sent a prompt).
 pub fn resume(
 	exe: Option<&str>,
 	agent: &str,
 	session: &str,
 	cwd: &Path,
+	server_args: &[String],
 	token: &str,
 ) -> Option<Vec<u8>> {
 	let pid = std::process::id();
@@ -227,22 +228,28 @@ pub fn resume(
 		.filter(|p| Path::new(p).is_absolute() && !p.chars().any(char::is_control))
 		.unwrap_or("tern");
 	let target = format!("{agent}:{session}");
-	if target.chars().any(char::is_control) {
-		return None;
+	let flags = if agent == "agy" { server_args } else { &[] };
+	let mut body = format!("pid={pid}:time={now}:argv=");
+	STANDARD.encode_string(exe, &mut body);
+	for arg in std::iter::once("acp")
+		.chain(flags.iter().map(String::as_str))
+		.chain(["--resume", &target])
+	{
+		if arg.len() > RESUME_MAX_BYTES || arg.chars().any(char::is_control) {
+			return None;
+		}
+		body.push(',');
+		STANDARD.encode_string(arg, &mut body);
+		if body.len() > RESUME_MAX_BYTES {
+			return None;
+		}
 	}
-	let mut body = format!(
-		"pid={pid}:time={now}:argv={},{},{},{}",
-		STANDARD.encode(exe),
-		STANDARD.encode("acp"),
-		STANDARD.encode("--resume"),
-		STANDARD.encode(&target),
-	);
 	if let Some(dir) = cwd.to_str()
 		&& cwd.is_absolute()
 		&& !dir.chars().any(char::is_control)
 	{
 		body.push_str(":cwd=");
-		body.push_str(&STANDARD.encode(dir));
+		STANDARD.encode_string(dir, &mut body);
 	}
 	let seq = sign_resume(&body, token);
 	(seq.len() <= RESUME_MAX_BYTES).then_some(seq)
@@ -351,6 +358,35 @@ mod tests {
 		assert_eq!(status_line("one\r\ntwo"), Some("one two".to_owned()));
 		let app = status(State::Idle, None, "my:app;x", None, StatusMeta::default());
 		assert_eq!(app, b"\x1b]7501;state=idle:app=myappx\x1b\\");
+	}
+
+	#[test]
+	fn resume_keeps_antigravity_server_flags_as_separate_arguments() {
+		let cwd = std::env::current_dir().expect("cwd");
+		let report = |agent, flags: &[String]| {
+			let bytes = resume(None, agent, "s:1", &cwd, flags, "token")?;
+			let text = std::str::from_utf8(&bytes).expect("OSC");
+			let (args, rest) = text.split_once(":argv=")?.1.split_once(":cwd=")?;
+			let decode =
+				|s: &str| String::from_utf8(STANDARD.decode(s).expect("base64")).expect("UTF-8");
+			assert_eq!(Path::new(&decode(rest.split_once(":mac=")?.0)), cwd);
+			Some(args.split(',').map(decode).collect::<Vec<_>>())
+		};
+		let flags = [
+			String::from("--dangerously-skip-permissions"),
+			String::from("--agent=code reviewer"),
+			String::from(r"--log-file=C:\it's a log\日志.txt"),
+		];
+		let argv = report("agy", &flags).expect("resume");
+		assert_eq!(argv[..2], ["tern", "acp"]);
+		assert_eq!(argv[2..5], flags);
+		assert_eq!(argv[5..], ["--resume", "agy:s:1"]);
+		assert_eq!(report("agy", &[]).unwrap(), ["tern", "acp", "--resume", "agy:s:1"]);
+		assert_eq!(report("copilot", &flags).unwrap(), ["tern", "acp", "--resume", "copilot:s:1"]);
+		for bad in [String::from("--agent=a\nb"), format!("--agent={}", "a".repeat(RESUME_MAX_BYTES))]
+		{
+			assert!(resume(None, "agy", "s", &cwd, &[flags[0].clone(), bad], "token").is_none());
+		}
 	}
 
 	#[test]

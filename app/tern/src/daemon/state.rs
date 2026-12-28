@@ -858,6 +858,9 @@ pub(super) enum ResumePlan {
 	/// Start the interactive integrated login shell and hand `argv` via a
 	/// one-time `0600` file (`TERN_RESUME_FILE`) executed at its first prompt.
 	ShellFile { argv: Vec<String>, cwd: String },
+	/// Reopen through a plugin's wrapper, keeping the authenticated ACP
+	/// server flags quoted for the pane's shell before `--resume`.
+	WrappedAcp { flags: String },
 	/// The selected record's explicit `cwd` key names `dir`, which is not
 	/// there now; per protocol, do not resume it anywhere else or fall back to
 	/// heuristics. A restored pane waits for it (`server::persist`).
@@ -934,11 +937,37 @@ pub(super) fn plan_resume(
 	reopen_hooked: bool,
 ) -> Option<ResumePlan> {
 	let record = select_resume(pane, current_user)?;
-	if reopen_hooked
-		&& ((pane.omp_session_file.is_some() && runs_omp(&record.argv))
-			|| (pane.acp_session.is_some() && runs_acp(&record.argv)))
-	{
-		return None;
+	if reopen_hooked {
+		if pane.omp_session_file.is_some() && runs_omp(&record.argv) {
+			return None;
+		}
+		if let Some(session) = &pane.acp_session
+			&& runs_acp(&record.argv)
+		{
+			// The handle and shell command alone are unauthenticated. Only
+			// carry flags from the selected record for this exact chat.
+			let [_, _, args @ .., option, target] = record.argv.as_slice() else {
+				return None;
+			};
+			if args.is_empty()
+				|| option != "--resume"
+				|| target != session
+				|| !target.starts_with("agy:")
+				|| record
+					.cwd
+					.as_ref()
+					.is_some_and(|cwd| Path::new(cwd) != Path::new(&pane.cwd))
+			{
+				return None;
+			}
+			let shell = Flavor::of(&pane.program)?;
+			let mut flags = String::new();
+			for arg in args {
+				flags.push(' ');
+				shell.quoted_into(arg, &mut flags);
+			}
+			return Some(ResumePlan::WrappedAcp { flags });
+		}
 	}
 	let argv = console_argv(&record.argv);
 	// Working directory priority: explicit `cwd` key (must exist or do not
@@ -2524,8 +2553,9 @@ mod tests {
 		// With a `reopen` hook, the pane's own chat reopens as a chat (the
 		// hook runs), not from the record; without one, or for another
 		// program's record, the record resumes.
-		p.omp_session_file = Some(String::from("/tmp/s.jsonl"));
-		p.resume = vec![rec(50, &["/usr/local/bin/omp", "--resume", "x"], "uid:501")];
+		let omp = dir.path().join("omp");
+		p.omp_session_file = Some(dir.path().join("s.jsonl").to_string_lossy().into_owned());
+		p.resume = vec![rec(50, &[omp.to_str().expect("UTF-8"), "--resume", "x"], "uid:501")];
 		assert_eq!(plan_resume(&p, "uid:501", true), None);
 		assert!(plan_resume(&p, "uid:501", false).is_some());
 		p.resume = vec![rec(51, &["lazygit"], "uid:501")];
@@ -2619,6 +2649,37 @@ mod tests {
 				cwd:  p.cwd.clone(),
 			})
 		);
+		// An Antigravity chat also reports the flags of its ACP server.
+		let flag = "--dangerously-skip-permissions";
+		let log = "--log-file=it's a log";
+		p.resume[0].argv.splice(2..2, words(&[flag, log]));
+		assert_eq!(
+			plan_resume(&p, "uid:501", false),
+			Some(ResumePlan::ShellFile {
+				argv: vec![
+					exe("tern.com"),
+					"acp".into(),
+					flag.into(),
+					log.into(),
+					"--resume".into(),
+					"agy:abc".into(),
+				],
+				cwd:  p.cwd.clone(),
+			})
+		);
+		assert_eq!(
+			plan_resume(&p, "uid:501", true),
+			Some(ResumePlan::WrappedAcp {
+				flags: " '--dangerously-skip-permissions' '--log-file=it''s a log'".into(),
+			})
+		);
+		assert_eq!(plan_resume(&p, "uid:999", true), None);
+		p.acp_session = Some("agy:other".into());
+		assert_eq!(plan_resume(&p, "uid:501", true), None);
+		p.acp_session = Some("agy:abc".into());
+		p.resume[0].cwd = Some(dir.path().to_string_lossy().into_owned());
+		assert_eq!(plan_resume(&p, "uid:501", true), None);
+		p.resume[0].cwd = None;
 		// Without a launcher beside it, the record runs as reported.
 		std::fs::remove_file(dir.path().join("tern.com")).expect("removes");
 		let Some(ResumePlan::ShellFile { argv, .. }) = plan_resume(&p, "uid:501", false) else {

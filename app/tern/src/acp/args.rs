@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use tern_acpchat::Start;
 
-use super::Chat;
+use super::{Chat, typed};
 use crate::daemon::handoff_token;
 
 /// What `tern acp …` was asked to do.
@@ -31,6 +31,9 @@ pub(super) enum Invocation {
 
 /// Parses `tern acp`'s arguments (after `acp`); the error is what is wrong.
 pub(super) fn parse(args: Vec<String>) -> Result<Invocation, String> {
+	if let Some(chat) = typed::agy_resume(&args) {
+		return Ok(Invocation::Direct { agent: "agy".to_owned(), chat });
+	}
 	let mut args = args.into_iter();
 	let first = args.next();
 	if let Some(cli) = first
