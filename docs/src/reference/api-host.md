@@ -735,7 +735,7 @@ flag and the session, quoted for `shell`. An ACP fork can also carry a
 | `agent` | `omp`, or `acp` for a `tern acp` chat |
 | `session` | omp's session file, or the chat's `<agent>:<session>` |
 | `how` | `restore` (`--restore`, an omp that understands it), `resume` (`--resume`) or `fork` (`--fork`) |
-| `command` | What runs before the flag: `omp` where it was typed in a shell, an agent pane's own command (an omp's without its first prompt), or `tern acp`; an earlier plugin's result |
+| `command` | What runs before the flag: `omp` where it was typed in a shell, an agent pane's own command (an omp's without its first prompt), the ACP launcher with any saved server flags, or an earlier plugin's result |
 | `line` | The command line the pane's shell was running, when known |
 
 On an Antigravity resume, `command` can include shell-quoted options such
