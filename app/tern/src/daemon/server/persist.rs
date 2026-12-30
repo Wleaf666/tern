@@ -308,6 +308,7 @@ impl Daemon {
 				Some(Handle::Acp(session)) => Some(session.clone()),
 				_ => None,
 			},
+			acp_resume_pid: state::acp_resume_pid(grid, handle),
 			command: p
 				.running
 				.as_ref()
@@ -692,6 +693,25 @@ impl Daemon {
 				resume_argv: None,
 				awaits:      Some(dir),
 			},
+			None if pane.acp_resume_pid.is_some() => {
+				// Don't reopen the session without its restrictions or replay
+				// the original command (including a possible first prompt).
+				tracing::warn!(pane = pane.pane, "no matching ACP resume command; leaving a shell");
+				let shell = if state::Flavor::of(&pane.program).is_some() {
+					pane.program.as_str()
+				} else {
+					""
+				};
+				Launch {
+					program:     shell.to_owned(),
+					args:        profile::login_args(shell),
+					cwd:         pane.cwd.clone(),
+					relaunched:  false,
+					typed:       None,
+					resume_argv: None,
+					awaits:      None,
+				}
+			},
 			plan @ (None | Some(state::ResumePlan::WrappedAcp { .. })) => {
 				let handle = pane
 					.acp_session
@@ -709,9 +729,7 @@ impl Daemon {
 				let relaunch =
 					state::relaunch(&pane.program, &pane.args, &pane.cwd, handle, reopen, filter)
 						.or_else(|| {
-							pane
-								.exited
-								.is_none()
+							(pane.acp_resume_pid.is_none() && pane.exited.is_none())
 								.then(|| state::rerun(&pane.program, &pane.args))
 								.flatten()
 						});
@@ -720,7 +738,13 @@ impl Daemon {
 				let typed = (pane.cut_off || running)
 					.then(|| {
 						state::typed_reopen(&pane.program, &pane.args, &pane.cwd, handle, reopen, filter)
-							.or_else(|| state::typed_rerun(&pane.args, pane.command.as_deref()))
+							.or_else(|| {
+								let line = pane
+									.command
+									.as_deref()
+									.filter(|_| pane.acp_resume_pid.is_none());
+								state::typed_rerun(&pane.args, line)
+							})
 					})
 					.flatten();
 				Launch {

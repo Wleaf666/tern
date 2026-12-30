@@ -909,6 +909,8 @@ pub(super) fn unix_now_ms() -> u64 {
 /// 4. Prefers ancestors over descendants (drops any record whose `ancestors`
 ///    names another surviving record's `pid`).
 /// 5. Among remaining records, prefers `first_process`, else the most recent.
+/// 6. A chat requiring an authenticated command can veto the winner, never
+///    promote a different record (including one still in its exit grace).
 pub(super) fn select_resume<'a>(
 	pane: &'a PaneState,
 	current_user: &str,
@@ -946,6 +948,25 @@ pub(super) fn select_resume<'a>(
 		.find(|r| r.first_process)
 		.or_else(|| roots.last())
 		.copied()
+		.filter(|r| {
+			pane
+				.acp_resume_pid
+				.is_none_or(|pid| pid != 0 && pid == r.pid)
+		})
+}
+
+/// The chat reports this alongside `tern_acp_session`. A terminal variable
+/// can only opt out of fallback, never supply options for a relaunch.
+pub(super) fn acp_resume_pid(screen: &Screen, handle: Option<&Handle>) -> Option<u32> {
+	let Handle::Acp(id) = handle? else {
+		return None;
+	};
+	let (_, value) = screen
+		.user_vars()
+		.iter()
+		.find(|(key, _)| key == "tern_acp_resume_pid")?;
+	let (pid, target) = value.split_once(':')?;
+	(target == id).then(|| pid.parse().unwrap_or(0))
 }
 
 /// A shell may report a logical `$PWD` while the chat reports its physical
@@ -970,26 +991,30 @@ pub(super) fn plan_resume(
 	reopen_hooked: bool,
 ) -> Option<ResumePlan> {
 	let record = select_resume(pane, current_user)?;
-	if reopen_hooked {
-		if pane.omp_session_file.is_some() && runs_omp(&record.argv) {
+	if reopen_hooked && pane.omp_session_file.is_some() && runs_omp(&record.argv) {
+		return None;
+	}
+	if pane.acp_resume_pid.is_some()
+		|| (reopen_hooked && pane.acp_session.is_some() && runs_acp(&record.argv))
+	{
+		// A record for an earlier session, even if otherwise eligible,
+		// cannot supply the current chat's launch options.
+		let [_, _, args @ .., option, target] = record.argv.as_slice() else {
+			return None;
+		};
+		if args.is_empty()
+			|| option != Reopen::Resume.flag()
+			|| Some(target) != pane.acp_session.as_ref()
+			|| !target.starts_with("agy:")
+			|| !runs_acp(&record.argv)
+		{
 			return None;
 		}
-		if let Some(session) = &pane.acp_session
-			&& runs_acp(&record.argv)
-		{
-			// The handle and shell command alone are unauthenticated. Only
-			// carry flags from the selected record for this exact chat.
-			let [_, _, args @ .., option, target] = record.argv.as_slice() else {
-				return None;
-			};
-			if args.is_empty()
-				|| option != "--resume"
-				|| target != session
-				|| !target.starts_with("agy:")
-				|| record
-					.cwd
-					.as_deref()
-					.is_some_and(|cwd| !same_directory(cwd, &pane.cwd))
+		if reopen_hooked {
+			if record
+				.cwd
+				.as_deref()
+				.is_some_and(|cwd| !same_directory(cwd, &pane.cwd))
 			{
 				return None;
 			}
@@ -2098,6 +2123,7 @@ mod tests {
 			args:               Vec::new(),
 			omp_session_file:   None,
 			acp_session:        None,
+			acp_resume_pid:     None,
 			command:            None,
 			cut_off:            false,
 			resume:             Vec::new(),
@@ -2685,7 +2711,19 @@ mod tests {
 		// An Antigravity chat also reports the flags of its ACP server.
 		let flag = "--dangerously-skip-permissions";
 		let log = "--log-file=it's a log";
+		p.acp_resume_pid = Some(7);
+		// A bare report from an earlier launch must not supply the session.
+		assert_eq!(plan_resume(&p, "uid:501", false), None);
 		p.resume[0].argv.splice(2..2, words(&[flag, log]));
+		// A different process may still be in the exit grace window,
+		// reporting this same session but different permissions.
+		p.resume[0].exited_at_ms = Some(9_999);
+		for pid in [0, 8] {
+			p.acp_resume_pid = Some(pid);
+			assert_eq!(plan_resume(&p, "uid:501", false), None);
+			assert_eq!(plan_resume(&p, "uid:501", true), None);
+		}
+		p.acp_resume_pid = Some(7);
 		assert_eq!(
 			plan_resume(&p, "uid:501", false),
 			Some(ResumePlan::ShellFile {
@@ -2709,6 +2747,7 @@ mod tests {
 		assert_eq!(plan_resume(&p, "uid:999", true), None);
 		p.acp_session = Some("agy:other".into());
 		assert_eq!(plan_resume(&p, "uid:501", true), None);
+		assert_eq!(plan_resume(&p, "uid:501", false), None);
 		p.acp_session = Some("agy:abc".into());
 		p.resume[0].cwd = Some(dir.path().to_string_lossy().into_owned());
 		assert_eq!(plan_resume(&p, "uid:501", true), None);
