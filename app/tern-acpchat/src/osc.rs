@@ -9,11 +9,8 @@ use std::{
 	time::{SystemTime, UNIX_EPOCH},
 };
 
-use sha2::{Digest as _, Sha256};
-use stencil_encoding::{
-	base64::{Engine as _, STANDARD},
-	hex,
-};
+use stencil_encoding::base64::{Engine as _, STANDARD};
+use stencil_term::resume::{self, Token};
 
 /// OSC 9;4: the indeterminate progress ring while a turn runs.
 pub const BUSY: &[u8] = b"\x1b]9;4;3\x07";
@@ -31,11 +28,9 @@ const STATUS_MODEL_MAX: usize = 96;
 /// The user variable naming the open session (`<agent>:<session>`).
 pub const SESSION_VAR: &str = "tern_acp_session";
 
-/// Environment variable carrying the per-terminal OSC 7577 token.
-pub const RESUME_TOKEN_ENV: &str = "OSC7577_TOKEN";
-
-/// Protocol minimum sequence length limit for OSC 7577 reports.
-const RESUME_MAX_BYTES: usize = 2048;
+/// Only this process's authenticated record can resume the named chat.
+/// Zero means there is no safe command. The hint never supplies arguments.
+const RECORD_ONLY_VAR: &str = "tern_acp_resume_pid";
 
 /// A program status (OSC 7501) state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,87 +191,64 @@ pub fn title(text: &str) -> Vec<u8> {
 	format!("\x1b]2;{clean}\x07").into_bytes()
 }
 
-/// OSC 1337 `SetUserVar`: `name` set to `value` (base64 on the wire).
-pub fn user_var(name: &str, value: &str) -> Vec<u8> {
-	format!("\x1b]1337;SetUserVar={name}={}\x07", STANDARD.encode(value)).into_bytes()
-}
-
-/// The session variable for `agent`'s session `session`.
-pub fn session(agent: &str, session: &str) -> Vec<u8> {
-	user_var(SESSION_VAR, &format!("{agent}:{session}"))
-}
-
-/// OSC 7577: reports how to resume `tern acp` on `agent`'s `session` in `cwd`
-/// with Tern's console program `exe` ([`crate::Launch::exe`]; `tern` when it
-/// is `None`, relative or holds control characters), authenticated with
-/// `token`. Only Antigravity's server flags travel with a resume, never the
-/// original command (which may also have sent a prompt). Do not persist
-/// Copilot's server arguments wholesale: `--additional-mcp-config` can
-/// include inline credentials, and the daemon saves the record to disk.
-pub fn resume(
+/// Report the chat's identity separately from the authenticated command.
+/// A flagged chat needs that command even when it could not be reported:
+/// neither the session id nor the original shell line is a safe substitute.
+/// Copilot's arguments can contain inline MCP credentials, so they must not
+/// be saved wholesale.
+pub fn session(
 	exe: Option<&str>,
 	agent: &str,
-	session: &str,
+	id: &str,
 	cwd: &Path,
 	server_args: &[String],
-	token: &str,
-) -> Option<Vec<u8>> {
-	let pid = std::process::id();
-	let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-	if pid == 0 || now == 0 {
-		return None;
-	}
-	let exe = exe
-		.filter(|p| Path::new(p).is_absolute() && !p.chars().any(char::is_control))
-		.unwrap_or("tern");
-	let target = format!("{agent}:{session}");
+	token: Option<&Token>,
+) -> (Vec<u8>, bool) {
+	let target = format!("{agent}:{id}");
 	let flags = if agent == "agy" { server_args } else { &[] };
-	let mut body = format!("pid={pid}:time={now}:argv=");
-	STANDARD.encode_string(exe, &mut body);
-	for arg in std::iter::once("acp")
-		.chain(flags.iter().map(String::as_str))
-		.chain(["--resume", &target])
-	{
-		if arg.len() > RESUME_MAX_BYTES || arg.chars().any(char::is_control) {
+	let report = token.and_then(|token| {
+		let exe = exe
+			.filter(|p| Path::new(p).is_absolute() && !p.chars().any(char::is_control))
+			.unwrap_or("tern");
+		if flags.len() > resume::MAX_ARGV - 4 {
 			return None;
 		}
-		body.push(',');
-		STANDARD.encode_string(arg, &mut body);
-		if body.len() > RESUME_MAX_BYTES {
+		let mut argv = Vec::with_capacity(flags.len() + 4);
+		argv.extend([exe, "acp"]);
+		argv.extend(flags.iter().map(String::as_str));
+		argv.extend(["--resume", target.as_str()]);
+		let dir = cwd.to_str().filter(|p| resume::valid_cwd(p));
+		if !flags.is_empty() && dir.is_none() {
 			return None;
 		}
+		report(Some(&argv), dir, token)
+	});
+	let can_reopen = flags.is_empty() || report.is_some();
+	let mut out = format!("\x1b]1337;SetUserVar={SESSION_VAR}=");
+	STANDARD.encode_string(&target, &mut out);
+	out.push_str(";SetUserVar=");
+	out.push_str(RECORD_ONLY_VAR);
+	if !flags.is_empty() {
+		let pid = if can_reopen { std::process::id() } else { 0 };
+		out.push('=');
+		STANDARD.encode_string(format!("{pid}:{target}"), &mut out);
 	}
-	if let Some(dir) = cwd.to_str()
-		&& cwd.is_absolute()
-		&& !dir.chars().any(char::is_control)
-	{
-		body.push_str(":cwd=");
-		STANDARD.encode_string(dir, &mut body);
+	out.push('\x07');
+	let mut out = out.into_bytes();
+	if let Some(seq) = report.or_else(|| token.and_then(resume_clear)) {
+		out.extend_from_slice(&seq);
 	}
-	let seq = sign_resume(&body, token);
-	(seq.len() <= RESUME_MAX_BYTES).then_some(seq)
+	(out, can_reopen)
+}
+
+fn report(argv: Option<&[&str]>, cwd: Option<&str>, token: &Token) -> Option<Vec<u8>> {
+	let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+	resume::format_report(std::process::id(), now, argv, cwd, token.as_str())
 }
 
 /// OSC 7577: removes this process's resume record on user-initiated quit.
-pub fn resume_clear(token: &str) -> Option<Vec<u8>> {
-	let pid = std::process::id();
-	let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-	if pid == 0 || now == 0 {
-		return None;
-	}
-	Some(sign_resume(&format!("pid={pid}:time={now}:clear=1"), token))
-}
-
-/// Signs an OSC 7577 `body` (without `:mac=`) with `token` and wraps it in
-/// `ESC ] 7577 ; ... ESC \`.
-fn sign_resume(body: &str, token: &str) -> Vec<u8> {
-	let mut hasher = Sha256::new();
-	hasher.update(body.as_bytes());
-	hasher.update(b":");
-	hasher.update(token.as_bytes());
-	let digest: [u8; 32] = hasher.finalize().into();
-	let mac = hex::encode(&digest);
-	format!("\x1b]7577;{body}:mac={mac}\x1b\\").into_bytes()
+pub fn resume_clear(token: &Token) -> Option<Vec<u8>> {
+	report(None, None, token)
 }
 
 /// OSC 7: the working directory as a `file://` URL, so Tern shows the
@@ -364,34 +336,64 @@ mod tests {
 
 	#[test]
 	fn resume_keeps_antigravity_server_flags_as_separate_arguments() {
+		use stencil_term::{Event, Screen, resume::Report};
+
 		let cwd = std::env::current_dir().expect("cwd");
-		let report = |agent, flags: &[String]| {
-			let bytes = resume(None, agent, "s:1", &cwd, flags, "token")?;
-			let text = std::str::from_utf8(&bytes).expect("OSC");
-			let (args, rest) = text.split_once(":argv=")?.1.split_once(":cwd=")?;
-			let decode =
-				|s: &str| String::from_utf8(STANDARD.decode(s).expect("base64")).expect("UTF-8");
-			assert_eq!(Path::new(&decode(rest.split_once(":mac=")?.0)), cwd);
-			Some(args.split(',').map(decode).collect::<Vec<_>>())
+		let token = Token::generate().expect("token");
+		let mut screen = Screen::new(80, 24);
+		screen.set_resume_token(token.clone());
+		let mut read = |agent, flags: &[String], token| {
+			let (bytes, automatic) = session(None, agent, "s:1", &cwd, flags, token);
+			screen.feed(&bytes);
+			let report = screen
+				.take_events()
+				.into_iter()
+				.find_map(|event| match event {
+					Event::Resume(report) => Some(report),
+					_ => None,
+				});
+			let guard = screen
+				.user_vars()
+				.iter()
+				.find(|(key, _)| key == RECORD_ONLY_VAR)
+				.map(|(_, value)| value.to_string());
+			(automatic, guard, report)
 		};
 		let flags = [
 			String::from("--dangerously-skip-permissions"),
+			String::from("--sandbox"),
 			String::from("--agent=code reviewer"),
-			String::from(r"--log-file=C:\it's a log\日志.txt"),
+			format!(r"--log-file=C:\it's a log\{}.txt", "日志".repeat(500)),
 		];
-		let argv = report("agy", &flags).expect("resume");
+		let (true, Some(guard), Some(Report::Set { pid, argv, cwd: Some(dir), .. })) =
+			read("agy", &flags, Some(&token))
+		else {
+			panic!("a report larger than 2 KiB still fits the terminal");
+		};
+		assert_eq!(guard, format!("{pid}:agy:s:1"));
+		assert_eq!(Path::new(&dir), cwd);
 		assert_eq!(argv[..2], ["tern", "acp"]);
-		assert_eq!(argv[2..5], flags);
-		assert_eq!(argv[5..], ["--resume", "agy:s:1"]);
-		assert_eq!(report("agy", &[]).unwrap(), ["tern", "acp", "--resume", "agy:s:1"]);
+		assert_eq!(argv[2..6], flags);
+		assert_eq!(argv[6..], ["--resume", "agy:s:1"]);
+		for bad in [
+			vec!["--sandbox".into(), "--agent=a\nb".into()],
+			vec!["--sandbox".into(), format!("--agent={}", "x".repeat(16_384))],
+			vec!["--sandbox".into(); resume::MAX_ARGV - 3],
+		] {
+			assert!(matches!(
+				read("agy", &bad, Some(&token)),
+				(false, Some(guard), Some(Report::Clear { .. })) if guard == "0:agy:s:1"
+			));
+		}
+		assert_eq!(read("agy", &flags, None), (false, Some("0:agy:s:1".into()), None));
+		assert_eq!(read("agy", &[], None), (true, None, None));
 		let config =
 			[String::from("--additional-mcp-config"), String::from(r#"{"env":{"KEY":"private"}}"#)];
-		let copilot = report("copilot", &config).expect("resume");
-		assert!(!copilot.iter().any(|word| word.contains("private")));
-		for bad in [String::from("--agent=a\nb"), format!("--agent={}", "a".repeat(RESUME_MAX_BYTES))]
-		{
-			assert!(resume(None, "agy", "s", &cwd, &[flags[0].clone(), bad], "token").is_none());
-		}
+		let (true, None, Some(Report::Set { argv, .. })) = read("copilot", &config, Some(&token))
+		else {
+			panic!("a regular session");
+		};
+		assert!(!argv.iter().any(|word| word.contains("private")));
 	}
 
 	#[test]

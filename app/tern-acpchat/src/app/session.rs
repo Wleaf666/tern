@@ -545,7 +545,12 @@ impl App {
 		{
 			Some(id) if reopens => self.reopen_in(id, place),
 			Some(_) => self.renew_in(place),
-			None => self.move_to(ui, place),
+			None => {
+				self.move_to(ui, place);
+				if let Some(id) = self.session.id.clone() {
+					self.report_resume(ui, &id);
+				}
+			},
 		}
 	}
 
@@ -617,27 +622,24 @@ impl App {
 		}
 		self.launch.cwd = place.cwd;
 		self.launch.add_dirs = place.add_dirs;
-		if let Some(id) = &self.session.id {
-			self.report_resume(ui, id);
-		}
 	}
 
-	/// Replace the whole record when the session or its folder changes. An
-	/// invalid report must not leave the previous session's command active.
-	fn report_resume(&self, ui: &mut Ui, id: &acp::SessionId) {
-		let Some(token) = &self.resume_token else {
-			return;
-		};
-		let report = osc::resume(
+	/// Keep the session available to the picker and plugins even when its
+	/// launch restrictions prevent unattended restoration.
+	fn report_resume(&mut self, ui: &mut Ui, id: &acp::SessionId) {
+		let (report, automatic) = osc::session(
 			self.launch.exe.as_deref(),
 			&self.launch.agent.id,
 			&id.0,
 			&self.launch.cwd,
 			&self.launch.forward.args,
-			token,
+			self.resume_token.as_ref(),
 		);
-		if let Some(seq) = report.or_else(|| osc::resume_clear(token)) {
-			ui.raw(&seq);
+		ui.raw(&report);
+		if !automatic {
+			self
+				.transcript
+				.notice(Tone::Warning, stencil_i18n::tr!("app_session.flags_not_saved"));
 		}
 	}
 
@@ -651,7 +653,6 @@ impl App {
 		config: Option<Vec<acp::SessionConfigOption>>,
 		default_model: Option<&str>,
 	) {
-		ui.raw(&osc::session(&self.launch.agent.id, &id.0));
 		// A load already reset the transcript before its replay. A new
 		// session or a resume keeps the scrollback, not its agent routes.
 		let replayed = self.session.opening.as_ref() == Some(&id)

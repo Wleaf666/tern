@@ -17,6 +17,12 @@ versions (`src/changelog.rs`).
 
 - Each tab remembers its own Files pane width
 
+### Fixed
+
+#### omp & agent chats
+
+- Antigravity chats keep startup flags such as `--sandbox` on restart, or warn you when they can’t reopen with those flags
+
 ## 1.0.7
 
 ### Changed
@@ -34,7 +40,6 @@ versions (`src/changelog.rs`).
 #### omp & agent chats
 
 - A chat started as `omp "PROMPT"` no longer gets its first prompt again when it wakes, reopens after a restart, or is forked
-- Antigravity chats lost startup flags such as `--dangerously-skip-permissions` when Tern restarted
 - Hibernated omp panes timed out on wake with "The program did not resume" in fish
 - Hibernation no longer stops a chat when the pane switched to a shell Tern cannot resume it through
 - Running `/fork` from an omp chat in Bash could leave the new pane blank when ble.sh attached from `.bashrc`

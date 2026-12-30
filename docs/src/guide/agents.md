@@ -61,6 +61,12 @@ interface. Settings › Agents › Custom agents adds any command that
 speaks ACP over stdio, and Settings › Agents › MCP servers gives agents in
 Tern's chat more tools.
 
+When Tern reopens an Antigravity chat, it keeps the server flags you used
+(`--sandbox`, `--dangerously-skip-permissions`, `--agent`, `--log-file`).
+If it can't save them securely, or they're too long, the chat warns you and
+won't reopen automatically. Run `agy --resume` with the same flags and
+choose the conversation. Tern doesn't resend an initial `-i` prompt.
+
 After one of these agents was updated, the next new chat with it opens with
 a **What's New** card: the release notes since the version you last used,
 folded by kind. Type `/changelog` to see the notes of the installed version
