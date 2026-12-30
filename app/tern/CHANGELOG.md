@@ -47,11 +47,6 @@ versions (`src/changelog.rs`).
 - Opening, expanding, scrolling and moving the pointer over a long Bash command, such as an inline script, no longer stutters
 - Switching to or away from Tern's window, or starting a performance report, stuttered with a long chat open
 - Very long chats with thousands of thoughts no longer stutter with every new message
-
-### Fixed
-
-#### omp & agent chats
-
 - Antigravity chats keep startup flags such as `--sandbox` on restart, or warn you when they can’t reopen with those flags
 
 ## 1.0.7
