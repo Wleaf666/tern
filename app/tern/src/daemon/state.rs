@@ -29,7 +29,9 @@
 //! own resume command and working directory ([`plan_resume`]). When a pane
 //! carries an accepted OSC 7577 record from the same OS user (still alive or
 //! exited within [`RESUME_EXIT_GRACE_MS`] before the daemon ended), the daemon
-//! resumes it directly—passing `argv` verbatim without shell parsing, either
+//! resumes it directly—passing `argv` verbatim without shell parsing (only a
+//! `tern acp` chat's launcher becomes the running Tern's: [`resume_argv`];
+//! its arguments and directory stay as recorded), either
 //! via a private one-time file at the integrated shell's first prompt, via a
 //! login shell positional-argument exec for `-c` panes, or as the first
 //! process on the pseudoterminal.
@@ -79,11 +81,14 @@ use std::{
 use bytes::Bytes;
 use flume::{Receiver, Sender};
 use stencil_hash::{HashMap, HashSet};
-use stencil_os::user::Env;
+use stencil_os::{path::enterable_dir, user::Env};
 use stencil_term::{Config, Prompt, Screen, SurfaceEnv, Theme};
 
 use self::file::Log;
-use super::wire::{PaneState, ResumeRecord, State};
+use super::{
+	identity::Actor,
+	wire::{PaneState, ResumeRecord, Showing, State},
+};
 pub use crate::session::shell_events::parse_omp_session as session_file;
 #[cfg(doc)]
 use crate::session::shell_events::{ACP_SESSION_VAR, OMP_SESSION_VAR, command_was_quit as quit};
@@ -881,9 +886,10 @@ pub(super) enum ResumePlan {
 	/// Start the interactive integrated login shell and hand `argv` via a
 	/// one-time `0600` file (`TERN_RESUME_FILE`) executed at its first prompt.
 	ShellFile { argv: Vec<String>, cwd: String },
-	/// Reopen through a plugin's wrapper, keeping the authenticated ACP
-	/// server flags quoted for the pane's shell before `--resume`.
-	WrappedAcp { flags: String },
+	/// Reopen `tern acp` chat `session` through the plugins' `reopen` filters.
+	/// Tern's command includes the record's `flags`, quoted for the pane's
+	/// shell.
+	Filtered { session: String, flags: String, cwd: String },
 	/// The selected record's explicit `cwd` key names `dir`, which is not
 	/// there now; per protocol, do not resume it anywhere else or fall back to
 	/// heuristics. A restored pane waits for it (`server::persist`).
@@ -984,7 +990,8 @@ fn same_directory(chat: &str, pane: &str) -> bool {
 /// With a plugin's `reopen` hook (`reopen_hooked`), a record of the pane's
 /// own agent chat (it reported an omp session file or a `tern acp` session)
 /// is left to the chat's reopening, which runs the hook (wrappers such as
-/// `sandbox -k omp`).
+/// `sandbox -k omp`); only the record knows the flags a chat's agent was
+/// given, so they go along ([`ResumePlan::Filtered`]).
 pub(super) fn plan_resume(
 	pane: &PaneState,
 	current_user: &str,
@@ -994,46 +1001,30 @@ pub(super) fn plan_resume(
 	if reopen_hooked && pane.omp_session_file.is_some() && runs_omp(&record.argv) {
 		return None;
 	}
-	if pane.acp_resume_pid.is_some()
-		|| (reopen_hooked && pane.acp_session.is_some() && runs_acp(&record.argv))
-	{
-		// A record for an earlier session, even if otherwise eligible,
-		// cannot supply the current chat's launch options.
-		let [_, _, args @ .., option, target] = record.argv.as_slice() else {
+	let filtered = if reopen_hooked && pane.acp_session.is_some() && runs_acp(&record.argv) {
+		let [_, _, flags @ .., option, session] = record.argv.as_slice() else {
 			return None;
 		};
-		if args.is_empty()
-			|| option != Reopen::Resume.flag()
-			|| Some(target) != pane.acp_session.as_ref()
-			|| !target.starts_with("agy:")
-			|| !runs_acp(&record.argv)
-		{
+		if flags.is_empty() || option != Reopen::Resume.flag() {
 			return None;
 		}
-		if reopen_hooked {
-			if record
-				.cwd
-				.as_deref()
-				.is_some_and(|cwd| !same_directory(cwd, &pane.cwd))
-			{
-				return None;
-			}
-			let shell = Flavor::of(&pane.program)?;
-			let mut flags = String::new();
-			for arg in args {
-				flags.push(' ');
-				shell.quoted_into(arg, &mut flags);
-			}
-			return Some(ResumePlan::WrappedAcp { flags });
+		let shell = Flavor::of(&pane.program)?;
+		let mut line = String::new();
+		for flag in flags {
+			line.push(' ');
+			shell.quoted_into(flag, &mut line);
 		}
-	}
-	let argv = console_argv(&record.argv);
-	// Working directory priority: explicit `cwd` key (must exist or do not
-	// resume!), else OS process cwd at acceptance (if it still exists), else
+		Some((session.clone(), line))
+	} else {
+		None
+	};
+	let argv = resume_argv(&record.argv);
+	// Working directory priority: explicit `cwd` key (must be enterable or do
+	// not resume!), else OS process cwd at acceptance (if it still is), else
 	// the pane's start directory (never untrusted OSC 7).
 	let cwd = if let Some(explicit) = &record.cwd {
 		let dir = Path::new(explicit);
-		if !dir.is_dir() {
+		if !enterable_dir(dir) {
 			tracing::info!(
 				pane = pane.pane,
 				cwd = %explicit,
@@ -1045,12 +1036,15 @@ pub(super) fn plan_resume(
 	} else if let Some(pcwd) = record
 		.process_cwd
 		.as_deref()
-		.filter(|d| Path::new(d).is_dir())
+		.filter(|d| enterable_dir(Path::new(d)))
 	{
 		pcwd.to_owned()
 	} else {
 		pane.cwd.clone()
 	};
+	if let Some((session, flags)) = filtered {
+		return Some(ResumePlan::Filtered { session, flags, cwd });
+	}
 
 	let is_c_pane = pane.args.iter().any(|a| a == "-c");
 	let direct =
@@ -1079,27 +1073,40 @@ pub(super) fn stand_in(pane: &PaneState) -> &str {
 	if bare { "" } else { &pane.program }
 }
 
-/// `argv` as a console runs it: a `tern.exe` program becomes the `tern.com`
-/// console launcher beside it ([`crate::exe`]) when there is one. Windows
-/// shells neither wait for the GUI-subsystem `tern.exe` nor hand it their
-/// console, so a `tern acp` resumed as it ends at once or fights the shell
-/// for the console; the chats of earlier builds reported it.
-fn console_argv(argv: &[String]) -> Cow<'_, [String]> {
-	let launcher = argv
-		.first()
-		.map(Path::new)
-		.filter(|exe| {
-			exe.file_name()
-				.is_some_and(|name| name.eq_ignore_ascii_case("tern.exe"))
-		})
-		.map(|exe| exe.with_file_name("tern.com"))
-		.filter(|launcher| launcher.is_file())
-		.and_then(|launcher| launcher.into_os_string().into_string().ok());
-	let Some(launcher) = launcher else {
+/// The command that runs a record's `argv` now, for its launch and for
+/// telling that it is back: a chat's launcher is this Tern's ([`own_argv`]),
+/// everything else is as recorded.
+pub(super) fn resume_argv(argv: &[String]) -> Cow<'_, [String]> {
+	own_argv(argv, crate::exe())
+}
+
+/// `argv` with the program of the running Tern, `exe`, when it is a Tern
+/// launcher's `acp`. A chat reports the path of the Tern it ran in: after an
+/// update that installs to a new path that is the previous version, or gone.
+/// A package's wrapped binary (Nix's `.tern-wrapped`) counts as a launcher:
+/// it is named as `exe` is.
+///
+/// Windows shells neither wait for the GUI-subsystem `tern.exe` nor hand it
+/// their console, so where `exe` is that, the `tern.com` console launcher
+/// recorded, or beside a recorded `tern.exe`, runs instead while it is there.
+fn own_argv<'a>(argv: &'a [String], exe: Option<&str>) -> Cow<'a, [String]> {
+	let named = |path: &str, names: &[&str]| {
+		Path::new(path)
+			.file_name()
+			.is_some_and(|name| names.iter().any(|n| name.eq_ignore_ascii_case(n)))
+	};
+	let (Some(exe), [recorded, command, ..]) = (exe, argv) else {
 		return Cow::Borrowed(argv);
 	};
+	let same_name = Path::new(recorded).file_name() == Path::new(exe).file_name();
+	if command != "acp" || !(same_name || named(recorded, &["tern", "tern.exe", "tern.com"])) {
+		return Cow::Borrowed(argv);
+	}
+	let console = Some(Path::new(recorded).with_file_name("tern.com"))
+		.filter(|launcher| named(exe, &["tern.exe"]) && launcher.is_file())
+		.and_then(|launcher| launcher.into_os_string().into_string().ok());
 	let mut argv = argv.to_vec();
-	argv[0] = launcher;
+	argv[0] = console.unwrap_or_else(|| exe.to_owned());
 	Cow::Owned(argv)
 }
 
@@ -1278,10 +1285,8 @@ pub(super) fn restartable(line: &str) -> bool {
 		| Program::Omp
 		| Program::Hermes
 		| Program::Gemini
-		| Program::Copilot
 		| Program::CursorAgent
 		| Program::Opencode
-		| Program::Antigravity
 		| Program::Agent
 		| Program::Vim
 		| Program::Helix
@@ -1291,6 +1296,17 @@ pub(super) fn restartable(line: &str) -> bool {
 		| Program::Monitor
 		| Program::Lazygit
 		| Program::Pager => true,
+		// Not with a first prompt, which would be sent again.
+		Program::Copilot | Program::Antigravity => {
+			!tern_lens::command::words(line).iter().skip(1).any(|word| {
+				matches!(
+					word.split('=').next(),
+					Some(
+						"-i" | "--i" | "--interactive" | "-prompt-interactive" | "--prompt-interactive"
+					)
+				)
+			})
+		},
 		// Not the GUI editors' launchers, which open windows of their own.
 		Program::Editor => !matches!(name, "zed" | "code" | "cursor" | "subl" | "windsurf"),
 		// Not emacsclient, which may open a frame of the server's.
@@ -1426,6 +1442,8 @@ pub(super) struct StateDelta {
 	pub(super) surfaces:    Option<SurfaceEnv>,
 	/// Live non-shadow pane ids in deterministic order.
 	pub(super) live_ids:    Vec<u64>,
+	/// What each device's window showing every window showed last.
+	pub(super) showing:     HashMap<Actor, Showing>,
 	/// Snapshots only for panes whose state changed since the last save.
 	pub(super) dirty_panes: Vec<PaneState>,
 }
@@ -1469,6 +1487,7 @@ struct StateMeta {
 	layouts:    BTreeMap<String, String>,
 	theme:      Theme,
 	surfaces:   Option<SurfaceEnv>,
+	showing:    HashMap<Actor, Showing>,
 	live_ids:   Vec<u64>,
 }
 
@@ -1542,6 +1561,7 @@ impl Assembler {
 					layouts: state.layouts,
 					theme: state.theme,
 					surfaces: state.surfaces,
+					showing: state.showing,
 					live_ids,
 				}
 			},
@@ -1562,6 +1582,7 @@ impl Assembler {
 					layouts:    delta.layouts,
 					theme:      delta.theme,
 					surfaces:   delta.surfaces,
+					showing:    delta.showing,
 					live_ids:   delta.live_ids,
 				}
 			},
@@ -1581,6 +1602,7 @@ impl Assembler {
 			theme: meta.theme,
 			surfaces: meta.surfaces,
 			panes,
+			showing: meta.showing.clone(),
 		}
 	}
 
@@ -1773,8 +1795,12 @@ impl Store {
 	}
 
 	/// Whether the next autosave would have to wait for the writer.
+	/// A full slot can outlive the writer. Let `save` report its exit.
 	pub(super) fn pending(&self) -> bool {
-		self.tx.as_ref().is_some_and(Sender::is_full)
+		self
+			.tx
+			.as_ref()
+			.is_some_and(|tx| tx.is_full() && !tx.is_disconnected())
 	}
 
 	/// Connects the single producer to its writer.
@@ -2623,6 +2649,23 @@ mod tests {
 		p.acp_session = Some(String::from("claude:abc"));
 		p.resume = vec![rec(52, &["tern", "acp", "claude"], "uid:501")];
 		assert_eq!(plan_resume(&p, "uid:501", true), None);
+		p.resume = vec![rec(53, &["tern", "acp", "--resume", "copilot:abc"], "uid:501")];
+		assert_eq!(plan_resume(&p, "uid:501", true), None);
+		// The flags of the chat's agent go with the hook's command, for the
+		// session and in the folder the record names.
+		let argv =
+			["tern", "acp", "--sandbox", "--deny-tool", "shell(it's)", "--resume", "copilot:abc"];
+		p.resume = vec![rec(54, &argv, "uid:501")];
+		p.resume[0].cwd = Some(dir.path().to_string_lossy().into_owned());
+		p.program = String::from("pwsh");
+		assert_eq!(
+			plan_resume(&p, "uid:501", true),
+			Some(ResumePlan::Filtered {
+				session: String::from("copilot:abc"),
+				flags:   String::from(" '--sandbox' '--deny-tool' 'shell(it''s)'"),
+				cwd:     dir.path().to_string_lossy().into_owned(),
+			})
+		);
 	}
 
 	#[cfg(unix)]
@@ -2662,102 +2705,39 @@ mod tests {
 	}
 
 	#[test]
-	fn a_powershell_agent_pane_resumes_its_chat_through_the_console_launcher() {
-		let dir = tempfile::tempdir().expect("tmp");
-		for exe in ["tern.exe", "tern.com"] {
-			std::fs::write(dir.path().join(exe), b"").expect("writes");
-		}
-		let exe = |name: &str| dir.path().join(name).to_str().expect("UTF-8").to_owned();
-		let mut p = saved(1, &Screen::new(80, 24));
-		p.program = String::from("pwsh.exe");
-		p.args = words(&["-NoLogo", "-c", "tern acp agy"]);
-		p.saved_at_ms = Some(10_000);
-		p.acp_session = Some(String::from("agy:abc"));
-		// What a chat of an earlier build reported: the GUI-subsystem binary.
-		p.resume = vec![ResumeRecord {
-			pid:           7,
-			argv:          vec![exe("tern.exe"), "acp".into(), "--resume".into(), "agy:abc".into()],
-			cwd:           None,
-			process_cwd:   None,
-			first_process: false,
-			ancestors:     Vec::new(),
-			user:          String::from("uid:501"),
-			started:       Some(1),
-			exited_at_ms:  None,
-		}];
-		// PowerShell stays the pane's program and waits on the launcher.
-		let command = format!(
-			"& (Get-Command -CommandType Application -TotalCount 1 -Name '{}') 'acp' '--resume' \
-			 'agy:abc'",
-			exe("tern.com")
-		);
-		assert_eq!(
-			plan_resume(&p, "uid:501", false),
-			Some(ResumePlan::ShellExec {
-				program: String::from("pwsh.exe"),
-				args:    words(&["-NoLogo", "-c", &command]),
-				cwd:     p.cwd.clone(),
-			})
-		);
-		// An interactive PowerShell gets the launcher in its resume file.
-		p.args = words(&["-NoLogo"]);
-		assert_eq!(
-			plan_resume(&p, "uid:501", false),
-			Some(ResumePlan::ShellFile {
-				argv: vec![exe("tern.com"), "acp".into(), "--resume".into(), "agy:abc".into()],
-				cwd:  p.cwd.clone(),
-			})
-		);
-		// An Antigravity chat also reports the flags of its ACP server.
-		let flag = "--dangerously-skip-permissions";
-		let log = "--log-file=it's a log";
-		p.acp_resume_pid = Some(7);
-		// A bare report from an earlier launch must not supply the session.
-		assert_eq!(plan_resume(&p, "uid:501", false), None);
-		p.resume[0].argv.splice(2..2, words(&[flag, log]));
-		// A different process may still be in the exit grace window,
-		// reporting this same session but different permissions.
-		p.resume[0].exited_at_ms = Some(9_999);
-		for pid in [0, 8] {
-			p.acp_resume_pid = Some(pid);
-			assert_eq!(plan_resume(&p, "uid:501", false), None);
-			assert_eq!(plan_resume(&p, "uid:501", true), None);
-		}
-		p.acp_resume_pid = Some(7);
-		assert_eq!(
-			plan_resume(&p, "uid:501", false),
-			Some(ResumePlan::ShellFile {
-				argv: vec![
-					exe("tern.com"),
-					"acp".into(),
-					flag.into(),
-					log.into(),
-					"--resume".into(),
-					"agy:abc".into(),
-				],
-				cwd:  p.cwd.clone(),
-			})
-		);
-		assert_eq!(
-			plan_resume(&p, "uid:501", true),
-			Some(ResumePlan::WrappedAcp {
-				flags: " '--dangerously-skip-permissions' '--log-file=it''s a log'".into(),
-			})
-		);
-		assert_eq!(plan_resume(&p, "uid:999", true), None);
-		p.acp_session = Some("agy:other".into());
-		assert_eq!(plan_resume(&p, "uid:501", true), None);
-		assert_eq!(plan_resume(&p, "uid:501", false), None);
-		p.acp_session = Some("agy:abc".into());
-		p.resume[0].cwd = Some(dir.path().to_string_lossy().into_owned());
-		assert_eq!(plan_resume(&p, "uid:501", true), None);
-		p.resume[0].cwd = None;
-		// Without a launcher beside it, the record runs as reported.
-		std::fs::remove_file(dir.path().join("tern.com")).expect("removes");
-		let Some(ResumePlan::ShellFile { argv, .. }) = plan_resume(&p, "uid:501", false) else {
-			panic!("a resume file");
+	fn a_chat_resumes_in_this_tern_and_other_programs_as_recorded() {
+		let program = |recorded: &str, exe: &str| {
+			let argv = words(&[recorded, "acp", "--resume", "agy:abc"]);
+			let resumed = own_argv(&argv, Some(exe));
+			assert_eq!(resumed[1..], argv[1..], "the arguments stay");
+			resumed[0].clone()
 		};
-		assert_eq!(argv[0], exe("tern.exe"));
+		let own = "/opt/tern-1.0.6/tern";
+		assert_eq!(program("/opt/tern-1.0.5/tern", own), own);
+		assert_eq!(program("/opt/tern-1.0.5/Tern", own), own);
+		let wrapped = "/nix/store/1-tern-1.0.6/bin/.tern-wrapped";
+		assert_eq!(program("/nix/store/0-tern-1.0.5/bin/.tern-wrapped", wrapped), wrapped);
+		for other in ["/opt/bin/other", "/opt/bin/tern.sh", "/opt/bin/tern-dev"] {
+			assert_eq!(program(other, own), other);
+		}
+		let list = words(&["/opt/tern-1.0.5/tern", "list"]);
+		assert_eq!(*own_argv(&list, Some(own)), list[..], "only chats");
+	}
+
+	#[test]
+	fn a_chat_keeps_a_console_launcher_where_this_tern_has_none() {
+		let dir = tempfile::tempdir().expect("tmp");
+		let at = |name: &str| dir.path().join(name).to_str().expect("UTF-8").to_owned();
+		let program = |recorded: &str, exe: &str| {
+			own_argv(&words(&[&at(recorded), "acp", "--resume", "agy:abc"]), Some(exe))[0].clone()
+		};
+		let (gui, console) = ("/new/tern.exe", "/new/tern.com");
+		// What was recorded is gone: this Tern is all there is.
+		assert_eq!(program("tern.com", gui), gui);
+		std::fs::write(at("tern.com"), b"").expect("writes");
+		assert_eq!(program("tern.com", gui), at("tern.com"));
+		assert_eq!(program("tern.exe", gui), at("tern.com"), "beside an earlier build's");
+		assert_eq!(program("tern.com", console), console, "this Tern's own is preferred");
 	}
 
 	#[test]
@@ -3040,6 +3020,7 @@ mod tests {
 			"emacs -nw notes.org",
 			"emacs.exe",
 			"nvim.exe",
+			"copilot --sandbox",
 		] {
 			assert!(restartable(line) || line.starts_with("tern acp"), "{line:?}");
 			// An agent pane whose chat reported no session runs it again.
@@ -3069,6 +3050,8 @@ mod tests {
 			"less x > y",
 			"claude\nmake",
 			"ssh host",
+			"copilot --sandbox -i hello",
+			"agy --prompt-interactive=hello",
 		] {
 			assert!(!restartable(line), "{line:?}");
 			assert_eq!(rerun("/bin/zsh", &own(&["-l", "-c", line])), None, "{line:?}");
@@ -3101,6 +3084,7 @@ mod tests {
 			theme:      stencil_term::Theme::default(),
 			surfaces:   None,
 			panes:      vec![pane(1, 20_000), pane(2, 50)],
+			showing:    HashMap::default(),
 		};
 		let all = lines(&state.panes[0]);
 		let small = state.panes[1].history.clone();
@@ -3161,6 +3145,7 @@ mod tests {
 			layouts:     layout(r#"{"v":1}"#),
 			theme:       Theme::default(),
 			surfaces:    None,
+			showing:     HashMap::default(),
 			live_ids:    vec![1, 2],
 			dirty_panes: Vec::new(),
 		}));
@@ -3183,6 +3168,7 @@ mod tests {
 			layouts:     layout(r#"{"v":2}"#),
 			theme:       Theme::default(),
 			surfaces:    None,
+			showing:     HashMap::default(),
 			live_ids:    vec![1, 2],
 			dirty_panes: vec![p1_next],
 		}));
@@ -3191,6 +3177,7 @@ mod tests {
 			layouts:     layout(r#"{"v":3}"#),
 			theme:       Theme::default(),
 			surfaces:    None,
+			showing:     HashMap::default(),
 			live_ids:    vec![1, 2],
 			dirty_panes: vec![p2_next],
 		}));
@@ -3209,6 +3196,7 @@ mod tests {
 			layouts:     layout(r#"{"v":4}"#),
 			theme:       Theme::default(),
 			surfaces:    None,
+			showing:     HashMap::default(),
 			live_ids:    vec![2],
 			dirty_panes: Vec::new(),
 		}));
@@ -3227,6 +3215,7 @@ mod tests {
 			theme:      Theme::default(),
 			surfaces:   None,
 			panes:      Vec::new(),
+			showing:    HashMap::default(),
 		}));
 		let cleared = assembler.manifest(&meta);
 		assert!(cleared.layouts.is_empty());
@@ -3252,6 +3241,7 @@ mod tests {
 				layouts:     BTreeMap::from([(String::new(), String::from(r#"{"step":1}"#))]),
 				theme:       Theme::default(),
 				surfaces:    None,
+				showing:     HashMap::default(),
 				live_ids:    vec![1, 2],
 				dirty_panes: Vec::new(),
 			},
@@ -3267,6 +3257,7 @@ mod tests {
 				layouts:     BTreeMap::from([(String::new(), String::from(r#"{"step":2}"#))]),
 				theme:       Theme::default(),
 				surfaces:    None,
+				showing:     HashMap::default(),
 				live_ids:    vec![1, 2],
 				dirty_panes: vec![p1],
 			},
@@ -3278,6 +3269,7 @@ mod tests {
 				layouts:     BTreeMap::from([(String::new(), String::from(r#"{"step":3}"#))]),
 				theme:       Theme::default(),
 				surfaces:    None,
+				showing:     HashMap::default(),
 				live_ids:    vec![1, 3],
 				dirty_panes: vec![p3],
 			},
@@ -3324,6 +3316,7 @@ mod tests {
 				theme:      Theme::default(),
 				surfaces:   None,
 				panes:      Vec::new(),
+				showing:    HashMap::default(),
 			},
 			vec![snap.clone()],
 		));

@@ -1,9 +1,8 @@
 //! GitHub blocks (`Body::GitHub`): a github.com repository's pull requests,
 //! issues and Actions runs drawn natively, each with its list.
 //!
-//! A block shows one page ([`Target`]): its toolbar ([`head`]: Back,
-//! Forward, where it is, Reload and ↗, which opens the page in the
-//! default browser) over the page's view: the lists ([`list`]), a pull
+//! A block shows one page ([`Target`]): its toolbar ([`head`]) over
+//! the page's view: the lists ([`list`]), a pull
 //! request ([`pull`]: its conversation and the [`commits`], [`checks`] and
 //! [`files`] tabs), an issue ([`issue`]) or a run ([`run`]). Pull requests
 //! and issues share their conversation ([`timeline`]), the facts beside it
@@ -454,12 +453,33 @@ fn failure(fail: &Fail) -> (std::borrow::Cow<'static, str>, std::borrow::Cow<'st
 
 /// Signs `gh` in: a tab beside the block runs `gh auth login`, whose
 /// prompts the user answers there.
+///
+/// On Windows, when native `gh` is not installed and a default WSL distribution
+/// is registered, runs `gh auth login` inside that distribution's login shell
+/// so it authenticates the same `gh` that [`crate::github::query`] invokes.
 fn sign_in(app: &mut Tern, id: u64) {
 	let cwd = app.session.pane(id).map(|p| p.dir.path.clone());
+	#[cfg(windows)]
+	if crate::session::hosts::on_this_machine(crate::session::hosts::host_of(app.session.space))
+		&& !crate::github::query::native_gh_installed()
+		&& let Some(distro) = crate::pathlink::default_distro()
+	{
+		let args = crate::github::query::wsl_gh_interactive_args(distro, "/tmp", &[
+			"auth",
+			"login",
+			"--hostname",
+			"github.com",
+			"--web",
+		]);
+		app.session
+			.new_tab_program(cwd, String::from("wsl.exe"), args);
+		app.render();
+		return;
+	}
 	app.session.new_tab_with(crate::session::Launch {
 		cwd,
 		command: Some(String::from("gh auth login --hostname github.com --web")),
-		block: None,
+		..Default::default()
 	});
 	app.render();
 }
@@ -658,6 +678,23 @@ fn link(doc: &Document, node: NodeId) -> Option<String> {
 	let button = doc.closest(node, "button");
 	let inner_button = button.is_some_and(|b| b != el && doc.ancestors(b).any(|a| a == el));
 	(!inner_button).then_some(url)
+}
+
+/// Opens the find in the job's log GitHub block `id` shows.
+pub fn find_in_log(app: &mut Tern, id: u64) {
+	run::open_find(app, id);
+}
+
+/// Whether that find is open.
+pub fn finding_in_log(app: &Tern, id: u64) -> bool {
+	run::finding(app, id)
+}
+
+/// Closes that find.
+pub fn close_find(app: &mut Tern, id: u64) {
+	if run::finding(app, id) {
+		run::toggle_find(app, id);
+	}
 }
 
 /// Opens `target` in a GitHub block ([`crate::session::Session::open_github`]:
@@ -865,6 +902,25 @@ mod tests {
 			.iter()
 			.filter_map(|p| p.github().cloned())
 			.collect()
+	}
+
+	#[test]
+	fn toolbar_close_leaves_the_focused_terminal_beside_it_open() {
+		let (mut app, _dir) = window();
+		app.ui.set_viewport(1400.0, 900.0, 1.0);
+		let term = app.session.focus_id().expect("a terminal");
+		let repo = Repo::new("stencil-hq", "tern");
+		super::open(&mut app, Target::Pull { repo, number: 91, tab: PullTab::Conversation });
+		app.session.focus(term);
+		app.render();
+		stencil_window::update(&mut app, 1000.0);
+
+		let close = app.ui.query_all(".gh-tb .tn-bar-x").unwrap()[0];
+		let at = center(&mut app, close);
+		press(&mut app, PointerButton::Primary, at, at);
+
+		assert!(blocks(&app).is_empty());
+		assert_eq!(app.session.focus_id(), Some(term));
 	}
 
 	#[test]
@@ -1116,7 +1172,7 @@ mod tests {
 		let term = app.session.focus_id().expect("a terminal");
 		let click = |app: &mut Tern, url: &str, alt: bool| {
 			let mods = Modifiers { alt, ..Modifiers::default() };
-			crate::view::follow_link(app, term, url, mods, true);
+			crate::view::follow_link(app, term, url, mods, true, crate::view::LinkOrigin::InApp);
 		};
 		click(&mut app, "https://github.com/stencil-hq/tern/pull/91/files", false);
 		let repo = Repo::new("stencil-hq", "tern");

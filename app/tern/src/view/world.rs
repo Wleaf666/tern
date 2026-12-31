@@ -68,7 +68,7 @@ pub enum World {
 	#[op("git-read")]
 	GitRead,
 	/// Waits until the path under the pointer has been checked for
-	/// existence.
+	/// existence and a followed link's file looked up.
 	///
 	/// The link modifier held, or a plain click opening links
 	/// ([`super::termlinks`]).
@@ -247,6 +247,9 @@ pub enum World {
 	/// ([`super::csd`]).
 	#[op("decorations {controls}")]
 	Decorations(Controls),
+	/// Simulates the Windows tablet posture for title-bar controls.
+	#[op("tablet-posture {on}")]
+	TabletPosture(OnOff),
 	/// Has the home indicator reach this many points up into the window, as
 	/// an iPhone's or iPad's does under a window running to the screen's
 	/// foot (0: none, or the keyboard is up).
@@ -278,6 +281,10 @@ pub enum World {
 	/// and Summon's terminal rows and foot; the window stays the viewport.
 	#[op("quick {style}")]
 	Quick(QuickStyle),
+	/// Drags the staged quick terminal's bottom edge, as Summon, until its
+	/// card is that tall in points ([`super::quick::stage_drag`]).
+	#[op("quick drag {height}")]
+	QuickDrag(f32),
 	/// Needs-attention entries recorded on the focused pane
 	/// ([`super::inbox::Seed`]).
 	#[op(flatten)]
@@ -416,6 +423,9 @@ pub enum World {
 	/// Profile blocks ([`super::profiler::Script`]).
 	#[op(flatten)]
 	Profile(super::profiler::Script),
+	/// Disassembler blocks ([`super::disasm::world::Script`]).
+	#[op(flatten)]
+	Disasm(super::disasm::world::Script),
 	/// Workplanes ([`super::workplane::Script`]).
 	#[op(flatten)]
 	Workplane(super::workplane::Script),
@@ -760,8 +770,8 @@ impl scenario::World for World {
 				app.session.by_hand(|s| s.resize(*d, floor));
 			},
 			Self::Tab(TabOp::New) => s.new_tab(),
-			Self::Tab(TabOp::Next) => s.cycle_tab(1),
-			Self::Tab(TabOp::Prev) => s.cycle_tab(-1),
+			Self::Tab(TabOp::Next) => super::vtabs::cycle(app, 1, false),
+			Self::Tab(TabOp::Prev) => super::vtabs::cycle(app, -1, false),
 			Self::Tab(TabOp::Close) => {
 				let active = s.nav.active;
 				s.close_tab(active);
@@ -805,6 +815,10 @@ impl scenario::World for World {
 				return Ok(Settle::After(SETTLED_MS));
 			},
 			Self::Decorations(controls) => super::csd::force(app, *controls),
+			Self::TabletPosture(on) => {
+				super::csd::set_tablet_posture(app, on.on());
+				return Ok(Settle::After(SETTLED_MS));
+			},
 			Self::HomeIndicator(points) => {
 				super::window::set_home_indicator(app, f64::from(*points));
 				app.render();
@@ -905,8 +919,19 @@ impl scenario::World for World {
 				super::quick::stage(app, *style);
 				return Ok(Settle::After(SETTLED_MS));
 			},
+			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+			Self::QuickDrag(height) if app.desktop.quick.is_some() => {
+				super::quick::stage_drag(app, *height);
+				return Ok(Settle::After(SETTLED_MS));
+			},
+			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+			Self::QuickDrag(_) => {
+				return Err(CommandError::Failed(String::from(
+					"no quick terminal here: `quick summon`",
+				)));
+			},
 			#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-			Self::Quick(_) => {
+			Self::Quick(_) | Self::QuickDrag(_) => {
 				return Err(CommandError::Failed(
 					stencil_i18n::tr!("core.world_scenario.quick_no_quick_terminal_here").into_owned(),
 				));
@@ -992,7 +1017,7 @@ impl scenario::World for World {
 					"theme": format!("{:?}", app.theme).to_lowercase(),
 					"active_tab": s.nav.active,
 					"focused": s.focus_id().map(|id| id.to_string()),
-					"settings": serde_json::to_value(&s.settings).map_err(|e| failed(e.to_string()))?,
+					"settings": crate::plugins::ops::settings::tree(&s.settings).map_err(failed)?,
 				});
 				crate::record::start(&dir, crate::record::Start { window, hosts, panes })
 					.map_err(|e| failed(e.to_string()))?;
@@ -1091,6 +1116,7 @@ impl scenario::World for World {
 				app.render();
 				return script.run(app);
 			},
+			Self::Disasm(script) => return Ok(script.run(app)),
 			Self::Workplane(script) => return script.run(app),
 			Self::Account(script) => return script.run(app),
 			#[cfg(target_os = "macos")]
@@ -1274,9 +1300,10 @@ fn git_read(app: &Tern) -> bool {
 		.is_none_or(|p| app.session.git.settled(&p.dir.path))
 }
 
-/// Whether the path under the pointer has been checked for existence.
+/// Whether the path under the pointer has been checked for existence, and a
+/// followed link's file looked up.
 fn link_read(app: &Tern) -> bool {
-	!super::termlinks::pending(app)
+	!super::termlinks::pending(app) && !super::file::looking_up(app)
 }
 
 /// Whether the focused pane's grid shows the text `expect` waits for on
@@ -1402,7 +1429,7 @@ fn surface_expected(app: &Tern) -> bool {
 /// script's rather than on whichever frame real time let them.
 #[cfg(desktop)]
 fn plugins_loaded(app: &Tern) -> bool {
-	app.session.plugins_quiet()
+	!app.plugins.reading() && app.session.plugins_quiet()
 }
 
 /// Whether the plugins `plugins fixtures` loaded have nothing under way:
@@ -1661,6 +1688,10 @@ pub(super) const HELP: stencil_harness::Help = stencil_harness::Help {
 		(
 			"tern open [--split right|down|--tab|--preview] [--wait] PATH[:LINE[:COL]]...",
 			"core.help.open",
+		),
+		(
+			"tern review [--base REF] [--name NAME] [--focus] [DIR]",
+			"core.help.review",
 		),
 		(
 			"tern ls|inspect|new|split|run|move|pip|dock|rename|focus|close|kill|wait|keep-open|send|\
@@ -1971,6 +2002,7 @@ pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
 	#[cfg(not(hosts))]
 	if !headless {
 		ios_launch(&mut app);
+		super::share_logs::clear();
 	}
 	#[cfg(target_os = "macos")]
 	if let Some(relocation) = relocation {
@@ -2017,7 +2049,7 @@ struct Launch {
 	/// `tern DIR`, or `tern FILE`'s directory.
 	target:  Option<PathBuf>,
 	/// `tern FILE[:LINE[:COL]]`: its directory, then the file in a tab.
-	file:    Option<(PathBuf, Option<u32>, Option<u32>)>,
+	file:    Option<(PathBuf, Option<stencil_code::LineRange>, Option<u32>)>,
 	/// `tern -e COMMAND…` ([`exec_argv`]): the launch's tab runs it.
 	command: Option<String>,
 }
@@ -2074,7 +2106,7 @@ impl Launch {
 /// Opens a launch's `tern FILE[:LINE[:COL]]` in a tab of its own.
 pub(super) fn open_file(
 	app: &mut Tern,
-	(path, line, col): (PathBuf, Option<u32>, Option<u32>),
+	(path, line, col): (PathBuf, Option<stencil_code::LineRange>, Option<u32>),
 ) -> Result<(), String> {
 	let path = dunce::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
 	let file = super::file::FileRef::local(path);
@@ -2530,6 +2562,7 @@ impl Tern {
 			"palette_scope": palette::is_open(self).then(|| palette::scope(self).label()),
 			"sessions": s.spaces.iter().map(|x| json!({
 				"name": x.name,
+				"color": x.color.map(TabColor::key),
 				"tabs": s.space_tabs(x.id).len(),
 				"current": x.id == s.space,
 			})).collect::<Vec<_>>(),
@@ -2544,6 +2577,8 @@ impl Tern {
 			"menu": menus::is_open(self),
 			"layout": s.settings.layout.label().to_lowercase(),
 			"tab_orientation": if s.settings.tabs == crate::settings::TabOrientation::Vertical { "vertical" } else { "horizontal" },
+			"tab_grouping": s.settings.tab_grouping.key(),
+			"tab_sorting": s.settings.tab_sorting.key(),
 			"tab_badges": super::tabbar::numbers(self),
 			"widgets": super::widgets::state(self),
 			"pane_headers": s.settings.pane_headers.label(),
@@ -2557,7 +2592,7 @@ impl Tern {
 			"pane_drag": self.pane_drag.dragging().map(|dragged| json!({
 				"pane": dragged.pane(),
 				"block": match dragged {
-					super::panedrag::Dragged::Block(command) => Some(command.id()),
+					super::panedrag::Dragged::Block(block) => Some(block.id()),
 					super::panedrag::Dragged::Pane(_) => None,
 				},
 				"over": self.pane_drag.hover().map(|h| format!("{} {:?}", h.pane, h.place)),
@@ -2680,7 +2715,7 @@ mod tests {
 		let launch = parse(&["project"]).expect("dir");
 		assert_eq!(launch.named_dir(), Some((project.clone(), true)), "a directory asks for a tab");
 		let launch = parse(&["project/notes.txt:3"]).expect("file");
-		assert_eq!(launch.file, Some((project.join("notes.txt"), Some(3), None)));
+		assert_eq!(launch.file, Some((project.join("notes.txt"), Some(3.into()), None)));
 		assert_eq!(launch.named_dir(), Some((project.clone(), false)), "the file has its own tab");
 		let launch = parse(&["--dir", "project"]).expect("--dir");
 		assert_eq!(launch.named_dir(), Some((project.clone(), false)));

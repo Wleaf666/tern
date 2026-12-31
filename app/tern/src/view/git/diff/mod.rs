@@ -18,7 +18,8 @@
 //! - [`rendered`]: a Markdown file's change drawn as documents, its changed
 //!   blocks and words marked (Rendered Markdown), in place of the rows.
 //! - [`minimap`]: the shared overlay scrollbar (`.kit-bar`) over the rows,
-//!   carrying find-hit marks while searching.
+//!   carrying find-hit marks while searching and change bands while every
+//!   unchanged line shows.
 //! - [`history`]: the file's commits (History mode).
 //! - [`phone`]: the page it is on the phone: one control row, a pinned hunk bar
 //!   and a floating thumb bar instead of the header and the floating
@@ -124,6 +125,8 @@ pub struct Diff {
 	open:     bool,
 	/// Row state.
 	body:     body::Body,
+	/// What the scrollbar's change bands stand for.
+	bands:    Vec<minimap::Band>,
 	/// History list state.
 	history:  history::History,
 	/// Uploaded image previews.
@@ -204,7 +207,7 @@ pub fn mount(app: &mut Tern, id: u64) {
 				</div>
 			</div>
 			<div class="kd-foot"/>
-			<div ref={&mut cmt} class="kd-cmt"/>
+			<div ref={&mut cmt} class="cmt"/>
 		</div>
 	);
 	let scrollbar = Scrollbar::attach(ui, view, scroll)
@@ -231,22 +234,11 @@ pub fn mount(app: &mut Tern, id: u64) {
 	phone::install(ui, root, id);
 	comments::install(ui, cmt, id);
 	body::install(ui, root, space, id);
-	let bar = FindBar::mount(
-		ui,
-		view,
-		FindSkin {
-			root:           "kd-find",
-			row:            "kd-find-row",
-			input:          "kd-q",
-			count:          "kd-n",
-			toggle:         "kd-find-toggle",
-			button:         "icon-btn",
-			replacement:    "kd-find-replace",
-			replace_button: "kd-find-replace-button",
-		},
-		false,
-	);
+	let bar = FindBar::mount(ui, view, FindSkin { root: "kd-find", ..FindSkin::EDITOR }, false);
 	let find = bar.nodes();
+	for node in [find.case, find.word, find.regex, find.within] {
+		ui.set_attr(node, "hidden", true);
+	}
 	ui.set_state(root, bar);
 	ui.on_action::<FindAction>(find.root, move |doc, act| {
 		match act {
@@ -410,9 +402,20 @@ pub fn sync(app: &mut Tern, id: u64) {
 	}
 	head::sync(app, id);
 	history::sync(app, id);
+	let before = unfolded(app, id);
 	body::sync(app, id);
+	if unfolded(app, id) != before {
+		// The header's toggle follows the rows.
+		head::sync(app, id);
+	}
 	head::sync_bar(app, id);
 	phone::sync_pin(app, id);
+}
+
+/// Whether block `id`'s rows show every unchanged line of their diff; `None`
+/// when there is none to reveal.
+fn unfolded(app: &Tern, id: u64) -> Option<bool> {
+	surface(app, id)?.body.unfolded()
 }
 
 /// Gives block `id`'s rows the keys (a review's focus home).
@@ -563,6 +566,18 @@ fn snippet_of(
 		scope: snippet::scope_label(&request.scope, subject),
 		runs,
 	})
+}
+
+/// Block `id`'s find bar while it is open: the diff's, else the whole
+/// file's code view's.
+pub fn find_bar(app: &Tern, id: u64) -> Option<NodeId> {
+	let open = open(app, id)?;
+	if open.search.is_some() {
+		return find(app, id).map(|bar| bar.root);
+	}
+	(open.mode == OpenMode::File)
+		.then(|| editor::find_bar(app, id))
+		.flatten()
 }
 
 /// Opens find-in-diff in block `id` (switching a whole-file view back to

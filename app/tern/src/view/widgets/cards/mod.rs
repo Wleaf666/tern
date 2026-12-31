@@ -642,7 +642,7 @@ impl Card for Plain {
 			Some(Kind::Plugin { plugin, widget }) => {
 				let pane = cx.pane.as_ref();
 				let rows = crate::plugins::widget(cx.app, plugin, widget, pane)
-					.map_or_default(|view| view.card);
+					.map_or_default(|render| render.view.card);
 				let buttons = rows.iter().any(|r| !r.actions.is_empty());
 				let acts = buttons && crate::plugins::widget_acts(cx.app, plugin, widget, pane);
 				let sliders = rows.iter().any(|r| r.slider.is_some());
@@ -760,6 +760,9 @@ impl Card for Plain {
 				}
 			</div>
 		);
+		if matches!(self.placed.kind(), Some(Kind::Plugin { .. })) {
+			Slider::align_values(doc, body);
+		}
 	}
 }
 
@@ -1015,7 +1018,7 @@ mod tests {
 		show(&mut app, widget, true);
 		stencil_window::update(&mut app, 1000.0);
 		let card = app.widgets.cards.active.expect("the card shows").1.root;
-		let sentence = app.ui.query_all(".wgc-load-say > span").unwrap()[1];
+		let sentence = app.ui.query_all(".wgc-load-say > span").unwrap()[0];
 		let (card, text) = (app.ui.rect(card).raw(), app.ui.rect(sentence).raw());
 		assert!(text.w > 0.0 && text.h > 16.0, "more than one line: {text:?}");
 		assert!(

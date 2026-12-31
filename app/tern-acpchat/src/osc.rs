@@ -5,6 +5,7 @@
 //! `paste::Paste`'s.)
 
 use std::{
+	iter,
 	path::Path,
 	time::{SystemTime, UNIX_EPOCH},
 };
@@ -191,59 +192,81 @@ pub fn title(text: &str) -> Vec<u8> {
 	format!("\x1b]2;{clean}\x07").into_bytes()
 }
 
-/// Report the chat's identity separately from the authenticated command.
-/// A flagged chat needs that command even when it could not be reported:
-/// neither the session id nor the original shell line is a safe substitute.
-/// Copilot's arguments can contain inline MCP credentials, so they must not
-/// be saved wholesale.
-pub fn session(
+/// OSC 1337 `SetUserVar`: `name` set to `value` (base64 on the wire).
+pub fn user_var(name: &str, value: &str) -> Vec<u8> {
+	format!("\x1b]1337;SetUserVar={name}={}\x07", STANDARD.encode(value)).into_bytes()
+}
+
+/// How the daemon reopens `agent`'s session `session`: the session variable
+/// and, given a `token`, the [`resume`] report (or [`resume_clear`], so that
+/// none of an earlier session stays when it can't be made).
+///
+/// The variable can't carry `flags`, so a chat that has some and can't report
+/// them clears it: it must not reopen without its sandbox or denied tools.
+pub fn reopen(
 	exe: Option<&str>,
 	agent: &str,
 	id: &str,
 	cwd: &Path,
-	server_args: &[String],
-	token: Option<&Token>,
-) -> (Vec<u8>, bool) {
-	let target = format!("{agent}:{id}");
-	let flags = if agent == "agy" { server_args } else { &[] };
-	let report = token.and_then(|token| {
-		let exe = exe
-			.filter(|p| Path::new(p).is_absolute() && !p.chars().any(char::is_control))
-			.unwrap_or("tern");
-		if flags.len() > resume::MAX_ARGV - 4 {
-			return None;
-		}
-		let mut argv = Vec::with_capacity(flags.len() + 4);
-		argv.extend([exe, "acp"]);
-		argv.extend(flags.iter().map(String::as_str));
-		argv.extend(["--resume", target.as_str()]);
-		let dir = cwd.to_str().filter(|p| resume::valid_cwd(p));
-		if !flags.is_empty() && dir.is_none() {
-			return None;
-		}
-		report(Some(&argv), dir, token)
-	});
-	let can_reopen = flags.is_empty() || report.is_some();
-	let mut out = format!("\x1b]1337;SetUserVar={SESSION_VAR}=");
-	STANDARD.encode_string(&target, &mut out);
-	out.push_str(";SetUserVar=");
-	out.push_str(RECORD_ONLY_VAR);
-	if !flags.is_empty() {
-		let pid = if can_reopen { std::process::id() } else { 0 };
-		out.push('=');
-		STANDARD.encode_string(format!("{pid}:{target}"), &mut out);
-	}
-	out.push('\x07');
-	let mut out = out.into_bytes();
+	flags: &[String],
+	token: Option<&str>,
+) -> Vec<u8> {
+	let report = token.and_then(|token| resume(exe, agent, session, cwd, flags, token));
+	let mut out = if report.is_some() || flags.is_empty() {
+		user_var(SESSION_VAR, &format!("{agent}:{session}"))
+	} else {
+		tracing::warn!("the agent's flags can't be saved; the chat won't reopen by itself");
+		user_var(SESSION_VAR, "")
+	};
 	if let Some(seq) = report.or_else(|| token.and_then(resume_clear)) {
 		out.extend_from_slice(&seq);
 	}
-	(out, can_reopen)
+	out
 }
 
-fn report(argv: Option<&[&str]>, cwd: Option<&str>, token: &Token) -> Option<Vec<u8>> {
+/// OSC 7577: reports how to resume `tern acp` on `agent`'s `session` in `cwd`
+/// with Tern's console program `exe` ([`crate::Launch::exe`]; `tern` when it
+/// is `None`, relative or holds control characters) and the agent's own
+/// `flags` ([`crate::Forward::resume`]), authenticated with `token`. Returns
+/// `None` if the sequence cannot fit within the protocol limit or contains
+/// control characters; it never leaves out a flag.
+fn resume(
+	exe: Option<&str>,
+	agent: &str,
+	session: &str,
+	cwd: &Path,
+	flags: &[String],
+	token: &str,
+) -> Option<Vec<u8>> {
+	let pid = std::process::id();
 	let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-	resume::format_report(std::process::id(), now, argv, cwd, token.as_str())
+	if pid == 0 || now == 0 {
+		return None;
+	}
+	let exe = exe
+		.filter(|p| Path::new(p).is_absolute() && !p.chars().any(char::is_control))
+		.unwrap_or("tern");
+	let target = format!("{agent}:{session}");
+	let mut body = format!("pid={pid}:time={now}:argv={}", STANDARD.encode(exe));
+	for arg in iter::once("acp")
+		.chain(flags.iter().map(String::as_str))
+		.chain(["--resume", &target])
+	{
+		if arg.len() > RESUME_MAX_BYTES || arg.chars().any(char::is_control) {
+			return None;
+		}
+		body.push(',');
+		STANDARD.encode_string(arg, &mut body);
+	}
+	if let Some(dir) = cwd.to_str()
+		&& cwd.is_absolute()
+		&& !dir.chars().any(char::is_control)
+	{
+		body.push_str(":cwd=");
+		body.push_str(&STANDARD.encode(dir));
+	}
+	let seq = sign_resume(&body, token);
+	(seq.len() <= RESUME_MAX_BYTES).then_some(seq)
 }
 
 /// OSC 7577: removes this process's resume record on user-initiated quit.
@@ -335,65 +358,42 @@ mod tests {
 	}
 
 	#[test]
-	fn resume_keeps_antigravity_server_flags_as_separate_arguments() {
-		use stencil_term::{Event, Screen, resume::Report};
-
+	fn a_chat_reopens_with_its_flags_or_not_by_itself() {
 		let cwd = std::env::current_dir().expect("cwd");
-		let token = Token::generate().expect("token");
-		let mut screen = Screen::new(80, 24);
-		screen.set_resume_token(token.clone());
-		let mut read = |agent, flags: &[String], token| {
-			let (bytes, automatic) = session(None, agent, "s:1", &cwd, flags, token);
-			screen.feed(&bytes);
-			let report = screen
-				.take_events()
-				.into_iter()
-				.find_map(|event| match event {
-					Event::Resume(report) => Some(report),
-					_ => None,
-				});
-			let guard = screen
-				.user_vars()
-				.iter()
-				.find(|(key, _)| key == RECORD_ONLY_VAR)
-				.map(|(_, value)| value.to_string());
-			(automatic, guard, report)
+		let named = String::from_utf8(user_var(SESSION_VAR, "copilot:s:1")).expect("utf-8");
+		let unnamed = String::from_utf8(user_var(SESSION_VAR, "")).expect("utf-8");
+		let report = |flags: &[String], token| {
+			String::from_utf8(reopen(None, "copilot", "s:1", &cwd, flags, token)).expect("utf-8")
 		};
-		let flags = [
-			String::from("--dangerously-skip-permissions"),
-			String::from("--sandbox"),
-			String::from("--agent=code reviewer"),
-			format!(r"--log-file=C:\it's a log\{}.txt", "日志".repeat(500)),
-		];
-		let (true, Some(guard), Some(Report::Set { pid, argv, cwd: Some(dir), .. })) =
-			read("agy", &flags, Some(&token))
-		else {
-			panic!("a report larger than 2 KiB still fits the terminal");
+		let argv = |report: &str| -> Vec<String> {
+			let (_, rest) = report.split_once(":argv=").expect("a command");
+			let decode = |arg| STANDARD.decode(arg).expect("base64");
+			let args = rest.split(':').next().expect("its words").split(',');
+			args
+				.map(|arg| String::from_utf8(decode(arg)).expect("utf-8"))
+				.collect()
 		};
-		assert_eq!(guard, format!("{pid}:agy:s:1"));
-		assert_eq!(Path::new(&dir), cwd);
-		assert_eq!(argv[..2], ["tern", "acp"]);
-		assert_eq!(argv[2..6], flags);
-		assert_eq!(argv[6..], ["--resume", "agy:s:1"]);
-		for bad in [
-			vec!["--sandbox".into(), "--agent=a\nb".into()],
-			vec!["--sandbox".into(), format!("--agent={}", "x".repeat(16_384))],
-			vec!["--sandbox".into(); resume::MAX_ARGV - 3],
-		] {
-			assert!(matches!(
-				read("agy", &bad, Some(&token)),
-				(false, Some(guard), Some(Report::Clear { .. })) if guard == "0:agy:s:1"
-			));
+		let flags = ["--sandbox", "--deny-tool", "shell(git push)", "it's \u{e9}"].map(String::from);
+		let kept = report(&flags, Some("token"));
+		assert!(kept.starts_with(&named), "{kept:?}");
+		assert_eq!(
+			argv(&kept),
+			[&["tern", "acp"], flags.each_ref().map(String::as_str).as_slice(), &[
+				"--resume",
+				"copilot:s:1"
+			],]
+			.concat()
+		);
+		// Without flags the session alone is enough.
+		assert_eq!(argv(&report(&[], Some("token"))), ["tern", "acp", "--resume", "copilot:s:1"]);
+		assert_eq!(report(&[], None), named);
+		// With flags no report can carry, nothing names the chat.
+		assert_eq!(report(&flags, None), unnamed);
+		for lost in ["a\nb".to_owned(), "a".repeat(RESUME_MAX_BYTES)] {
+			let report = report(&["--deny-tool".to_owned(), lost], Some("token"));
+			assert!(report.starts_with(&unnamed), "{report:?}");
+			assert!(report.contains(":clear=1") && !report.contains("argv="), "{report:?}");
 		}
-		assert_eq!(read("agy", &flags, None), (false, Some("0:agy:s:1".into()), None));
-		assert_eq!(read("agy", &[], None), (true, None, None));
-		let config =
-			[String::from("--additional-mcp-config"), String::from(r#"{"env":{"KEY":"private"}}"#)];
-		let (true, None, Some(Report::Set { argv, .. })) = read("copilot", &config, Some(&token))
-		else {
-			panic!("a regular session");
-		};
-		assert!(!argv.iter().any(|word| word.contains("private")));
 	}
 
 	#[test]

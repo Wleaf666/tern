@@ -7671,8 +7671,10 @@ dependencies = [
  "block2",
  "etude",
  "flume",
+ "js-sys",
  "libloading",
  "ndk",
+ "ndk-sys",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -7695,6 +7697,10 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
+ "web-sys",
  "windows",
  "zune-jpeg",
 ]
@@ -8285,10 +8291,12 @@ dependencies = [
  "stencil-thread",
  "stencil-time",
  "stencil-vcs",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "ureq",
+ "url",
  "web-time",
  "xutf",
 ]
@@ -8458,6 +8466,7 @@ dependencies = [
  "stencil-cfg",
  "stencil-checkout",
  "stencil-diagram-view",
+ "stencil-encoding",
  "stencil-harness",
  "stencil-hash",
  "stencil-highlight",
@@ -8666,6 +8675,7 @@ dependencies = [
  "futures-sink",
  "getrandom 0.4.3",
  "http",
+ "jiff",
  "libc",
  "ml-dsa",
  "noq",
@@ -8751,6 +8761,7 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
+ "zbus",
 ]
 
 [[package]]
@@ -8963,8 +8974,12 @@ dependencies = [
  "stencil-platform",
  "stencil-thread",
  "tracing",
+ "wayland-client",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
  "windows",
  "x11rb",
+ "xkbcommon-dl",
  "zbus",
 ]
 
@@ -9135,6 +9150,7 @@ name = "stencil-termview"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "icu_properties",
  "parking_lot",
  "stencil-cfg",
  "stencil-effects",
@@ -9171,6 +9187,7 @@ name = "stencil-text"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "flume",
  "fontconfig-parser",
  "fontdb",
  "harfrust",
@@ -9212,6 +9229,7 @@ version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "memchr",
+ "objc2-core-foundation",
  "regex",
  "smallvec",
  "stencil-i18n",
@@ -9313,6 +9331,7 @@ dependencies = [
  "bytemuck",
  "flume",
  "hashbrown 0.17.1",
+ "indexmap 2.14.2",
  "parking_lot",
  "serde",
  "slotmap",
@@ -9427,6 +9446,7 @@ dependencies = [
  "stencil-color",
  "stencil-devtools",
  "stencil-effects",
+ "stencil-gfx",
  "stencil-harness",
  "stencil-i18n",
  "stencil-image",
@@ -9940,8 +9960,10 @@ dependencies = [
  "stencil-notebook",
  "stencil-os",
  "stencil-path",
+ "stencil-pdf",
  "stencil-platform",
  "stencil-procs",
+ "stencil-raster",
  "stencil-screen",
  "stencil-secrets",
  "stencil-settings",
@@ -10271,7 +10293,7 @@ dependencies = [
 
 [[package]]
 name = "tern-sdk"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "base64 0.23.1",
  "libc",
@@ -11576,6 +11598,19 @@ dependencies = [
  "bitflags 2.13.2",
  "wayland-backend",
  "wayland-client",
+ "wayland-scanner",
+]
+
+[[package]]
+name = "wayland-protocols-misc"
+version = "0.3.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e9567599ef23e09b8dad6e429e5738d4509dfc46b3b21f32841a304d16b29c8"
+dependencies = [
+ "bitflags 2.13.2",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "wayland-scanner",
 ]
 

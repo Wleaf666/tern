@@ -19,7 +19,7 @@ use super::{
 	pane::Facts,
 };
 use crate::{
-	plugins::{PaneInput, WidgetDecl},
+	plugins::{PaneInput, WidgetDecl, WidgetRender},
 	usage::Provider,
 	view::procs::units,
 	widgets::{Builtin, Placed, Style},
@@ -155,6 +155,14 @@ fn level(share: f32, (warn, bad): (f32, f32)) -> Option<&'static str> {
 	}
 }
 
+pub(super) fn logical_cpus(count: usize) -> String {
+	tr!("widgets.cards_load.logical_cpus", value = stencil_i18n::Arg::display(&count))
+}
+
+pub(super) fn load_title(count: usize) -> String {
+	tr!("widgets.face.load_average_intervals", cpus = logical_cpus(count))
+}
+
 /// `share` (0–1) as a whole percent: `33%`.
 fn percent(share: f32) -> String {
 	format!("{:.0}%", (share * 100.0).clamp(0.0, 100.0))
@@ -265,14 +273,7 @@ fn system(history: &std::collections::VecDeque<Vitals>, b: Builtin) -> Option<Me
 			let text = now
 				.load
 				.map_or_else(|| String::from("—"), |[a, b, c]| format!("{a:.2} {b:.2} {c:.2}"));
-			Meter {
-				text,
-				title: tr!(
-					"widgets.face.load_average_over_1_5_and_15_minutes_on_cores",
-					value = stencil_i18n::Arg::display(&now.cores),
-				),
-				..Meter::default()
-			}
+			Meter { text, title: load_title(now.cores), ..Meter::default() }
 		},
 		_ => return None,
 	};
@@ -496,7 +497,9 @@ fn plugin_widget(cx: &Cx<'_>, placed: &Placed, plugin: &str, widget: &str) -> Fa
 	else {
 		return Face::Blank(placed.id.clone());
 	};
-	let Some(view) = crate::plugins::widget(cx.app, plugin, widget, cx.pane.as_ref()) else {
+	let Some(WidgetRender { view, style_source }) =
+		crate::plugins::widget(cx.app, plugin, widget, cx.pane.as_ref())
+	else {
 		return Face::Blank(decl.name.clone());
 	};
 	let meter = Meter {
@@ -513,6 +516,7 @@ fn plugin_widget(cx: &Cx<'_>, placed: &Placed, plugin: &str, widget: &str) -> Fa
 		tone: view.tone,
 		click: view.command.map(Act::Command),
 		plugin: Some(plugin.to_owned()),
+		style_source,
 		..Meter::default()
 	};
 	let offered: Vec<_> = decl.styles.iter().map(|s| s.def()).collect();
