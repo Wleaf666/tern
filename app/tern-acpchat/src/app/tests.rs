@@ -1927,10 +1927,10 @@ fn a_saved_antigravity_model_lands_before_the_launch_prompt() {
 fn a_flagged_chat_warns_when_automatic_restore_cannot_keep_its_options() {
 	let mut chat = Chat::agy();
 	chat.app.resume_token = None;
-	chat.app.launch.forward.args = vec![String::from("--sandbox")];
+	chat.app.launch.forward.resume = vec![String::from("--sandbox")];
 	chat
 		.app
-		.adopt(&mut chat.ui, acp::SessionId::new("s1"), None, None, None);
+		.adopt(&mut chat.ui, acp::SessionId::new("s1"), None, None, Preset::default());
 	assert!(
 		chat
 			.app

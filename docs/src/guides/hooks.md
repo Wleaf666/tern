@@ -199,7 +199,7 @@ what Tern would run, `ev.how` whether it resumes, restores or forks, and
 `ev.session` the session it opens.
 
 For ACP chats, match `ev.agent == "acp"` rather than comparing `ev.command`
-to `"tern acp"`. On an Antigravity resume, `ev.command` can include flags
+to `"tern acp"`. On a Copilot or Antigravity resume, `ev.command` can include flags
 such as `--sandbox` or `--dangerously-skip-permissions`, already quoted for
 the shell. Wrap `ev.command` to keep them. If you return a different command,
 Tern won't add those flags to it.

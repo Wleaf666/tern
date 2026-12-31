@@ -79,9 +79,12 @@ gets the flags it was started with again, such as `--sandbox`. MCP servers
 given as JSON to Copilot's `--additional-mcp-config` are not saved, as they
 can hold credentials, and neither are the permissions given alongside them
 (`--allow-tool`, `--yolo`): Copilot asks again. Put the servers in a file
-(`--additional-mcp-config @mcp.json`) to keep both. A chat whose flags can't
-be saved, because they are too long or Tern runs as root or administrator,
-doesn't go back to its session by itself: resume it yourself.
+(`--additional-mcp-config @mcp.json`) to keep both.
+
+If Tern can't save the flags, for example because they're too long or Tern
+runs as root or administrator, the chat warns you and won't reopen by itself.
+Resume it with the same flags and choose the conversation. For example,
+use `agy --sandbox --resume` without repeating the initial `-i` prompt.
 
 A new chat starts on the model and thinking level you last picked with that
 agent in Tern. A model or effort flag goes first, for that chat only. Until
@@ -89,12 +92,6 @@ you pick a model, or once the agent no longer offers it, the agent's own
 default applies (for Antigravity, the model saved by `agy`). Tern never
 changes the agent's settings, and reopening a chat doesn't apply your last
 pick to it.
-
-When Tern reopens an Antigravity chat, it keeps the server flags you used
-(`--sandbox`, `--dangerously-skip-permissions`, `--agent`, `--log-file`).
-If it can't save them securely, or they're too long, the chat warns you and
-won't reopen automatically. Run `agy --resume` with the same flags and
-choose the conversation. Tern doesn't resend an initial `-i` prompt.
 
 After one of these agents was updated, the next new chat with it opens with
 a **What's New** card: the release notes since the version you last used,

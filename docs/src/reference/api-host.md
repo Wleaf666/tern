@@ -738,7 +738,7 @@ flag and the session, quoted for `shell`. An ACP fork can also carry a
 | `command` | What runs before the flag: `omp` where it was typed in a shell, an agent pane's own command (an omp's without its first prompt), or `tern acp` with any saved server flags; an earlier plugin's result |
 | `line` | The command line the pane's shell was running, when known |
 
-On an Antigravity resume, `command` can include shell-quoted options such
+On a Copilot or Antigravity resume, `command` can include shell-quoted options such
 as `tern acp '--sandbox'` or `tern acp '--dangerously-skip-permissions'`.
 Wrapping `command` keeps those options. Replacing it discards them.
 An ACP chat starts each restore from its launcher, not a previous wrapper.
